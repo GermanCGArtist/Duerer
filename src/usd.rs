@@ -421,6 +421,84 @@ pub fn write_ref_layer(path: &Path, refs: &[String], custom: &str) -> Result<u64
 
 /// `water_opacity`: Blender 5.x maps UsdPreviewSurface opacity to Transmission (1 - opacity);
 /// Storm/Karma treat it as alpha. 0.85 reads as bright in-game-like water in Cycles (see NOTES).
+/// Native Cycles network (render context "cycles"), read by the Cycles Hydra delegate instead of
+/// the UsdPreviewSurface translation, which in hdCycles (2026-10) drops opacityThreshold, the
+/// emission connection (mapped to the old socket name) and texture scale, and filters linearly.
+/// Other renderers (Storm, Blender) ignore this output and keep using UsdPreviewSurface.
+fn write_cycles_network(s: &mut String, m: &Material, base: &str, water_opacity: f32) {
+    let tex = |s: &mut String, name: &str, file: &str| {
+        let _ = write!(
+            s,
+            "\n            def Shader \"{name}\"\n            {{\n                uniform token info:id = \"cycles_image_texture\"\n                asset inputs:filename = @./{file}@\n                token inputs:interpolation = \"closest\"\n                token inputs:extension = \"periodic\"\n                string inputs:colorspace = \"sRGB\"\n                float3 inputs:vector.connect = <{base}/CyclesUV.outputs:UV>\n                color3f outputs:color\n                float outputs:alpha\n            }}\n"
+        );
+    };
+    let (rough, ior) = match m.kind {
+        MatKind::Water => (0.05, 1.33),
+        MatKind::Translucent => (0.1, 1.5),
+        _ => (0.9, 1.5),
+    };
+    let _ = write!(s, "\n            def Shader \"CyclesBsdf\"\n            {{\n                uniform token info:id = \"cycles_principled_bsdf\"\n                float inputs:roughness = {rough}\n                float inputs:ior = {ior}\n");
+    let c = m.color;
+    match &m.file {
+        Some(_) => {
+            let _ = writeln!(s, "                color3f inputs:base_color.connect = <{base}/CyclesTex.outputs:color>");
+        }
+        None => {
+            let _ = writeln!(s, "                color3f inputs:base_color = ({}, {}, {})", c[0], c[1], c[2]);
+        }
+    }
+    match (m.kind, m.file.is_some()) {
+        (MatKind::Cutout | MatKind::Glow, true) => {
+            let _ = writeln!(s, "                float inputs:alpha.connect = <{base}/CyclesCutout.outputs:value>");
+        }
+        (MatKind::Translucent, true) => {
+            let _ = writeln!(s, "                float inputs:alpha.connect = <{base}/CyclesTex.outputs:alpha>");
+        }
+        (MatKind::Water, _) => {
+            let _ = writeln!(s, "                float inputs:transmission_weight = {}", (1.0 - water_opacity).clamp(0.0, 1.0));
+        }
+        _ => {}
+    }
+    if let Some((_, k)) = &m.emissive {
+        let _ = writeln!(s, "                color3f inputs:emission_color.connect = <{base}/CyclesEmission.outputs:color>\n                float inputs:emission_strength = {k}");
+    } else if m.kind == MatKind::Glow && m.file.is_some() {
+        let _ = writeln!(s, "                color3f inputs:emission_color.connect = <{base}/CyclesTex.outputs:color>\n                float inputs:emission_strength = 1");
+    } else if m.kind == MatKind::Lava && m.file.is_none() {
+        let _ = writeln!(s, "                color3f inputs:emission_color = ({}, {}, {})\n                float inputs:emission_strength = 1", c[0], c[1], c[2]);
+    }
+    s.push_str("                token outputs:BSDF\n            }\n");
+    if let Some(file) = &m.file {
+        let _ = write!(s, "\n            def Shader \"CyclesUV\"\n            {{\n                uniform token info:id = \"cycles_uvmap\"\n                string inputs:attribute = \"st\"\n                float3 outputs:UV\n            }}\n");
+        tex(s, "CyclesTex", file);
+        if matches!(m.kind, MatKind::Cutout | MatKind::Glow) {
+            let _ = write!(s, "\n            def Shader \"CyclesCutout\"\n            {{\n                uniform token info:id = \"cycles_math\"\n                token inputs:math_type = \"greater_than\"\n                float inputs:value1.connect = <{base}/CyclesTex.outputs:alpha>\n                float inputs:value2 = 0.5\n                float outputs:value\n            }}\n");
+        }
+        if let Some((efile, _)) = &m.emissive {
+            tex(s, "CyclesEmission", efile);
+        }
+    }
+}
+
+/// `materials_cycles.usda`: overs adding a native Cycles network (render context "cycles") to every
+/// material. Kept out of materials.usda because `cycles_*` shader ids are unknown to USD's Sdr
+/// registry, which makes validators fail; `world_cycles.usda` = this layer over `world.usda`.
+pub fn write_cycles_materials(path: &Path, mats: &[Material], water_opacity: f32) -> Result<u64> {
+    let mut s = String::new();
+    header(&mut s, "");
+    s.push_str("over \"World\"\n{\n    over \"Materials\"\n    {\n");
+    let mut mats: Vec<&Material> = mats.iter().collect();
+    mats.sort_by(|a, b| a.name.cmp(&b.name));
+    for m in mats {
+        let base = format!("/World/Materials/{}", m.name);
+        let _ = write!(s, "        over \"{}\"\n        {{\n            token outputs:cycles:surface.connect = <{base}/CyclesBsdf.outputs:BSDF>\n", m.name);
+        write_cycles_network(&mut s, m, &base, water_opacity);
+        s.push_str("        }\n\n");
+    }
+    s.push_str("    }\n}\n");
+    std::fs::write(path, &s)?;
+    Ok(s.len() as u64)
+}
+
 pub fn write_materials(path: &Path, mats: &[Material], water_opacity: f32) -> Result<u64> {
     let mut s = String::new();
     header(&mut s, "");

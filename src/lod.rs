@@ -63,9 +63,22 @@ struct Coarse {
     opaque: bool,
     /// any block of the cell reachable from the sky (cave culling)
     vis: bool,
+    /// Fluid cells: world y of the real water surface (top fluid block + 14/16, or the cell top
+    /// when the water continues above), so LOD water lines up with full-detail water.
+    fluid_top: f32,
 }
 
-const AIR_CELL: Coarse = Coarse { class: Class::Air, rep: AIR, at: [0; 3], opaque: false, vis: true };
+const AIR_CELL: Coarse = Coarse { class: Class::Air, rep: AIR, at: [0; 3], opaque: false, vis: true, fluid_top: 0.0 };
+
+/// Tall blocks without a full side that still form walls: glass panes, iron bars, fences, walls.
+/// (Plants have no cullface; carpets, rails and plates are flat.)
+fn thin(b: &Baked) -> bool {
+    if b.quads.is_empty() || !b.quads.iter().any(|q| q.cull.is_some()) {
+        return false;
+    }
+    let (lo, hi) = b.quads.iter().flat_map(|q| q.pos.iter()).fold((f32::MAX, f32::MIN), |(l, h), p| (l.min(p[1]), h.max(p[1])));
+    hi - lo >= 0.75
+}
 
 fn structural(b: &Baked) -> bool {
     !b.quads.is_empty() && b.full_geom.iter().any(|&g| g)
@@ -97,10 +110,12 @@ impl<'a> LodCtx<'a> {
             .iter()
             .zip(lm)
             .map(|(b, m)| {
-                if b.fluid != Fluid::None && !structural(b) {
-                    1
-                } else if structural(b) && m.is_some() {
+                if structural(b) && m.is_some() {
                     2
+                } else if thin(b) && m.is_some() {
+                    3
+                } else if b.fluid != Fluid::None {
+                    1
                 } else {
                     0
                 }
@@ -115,6 +130,21 @@ impl<'a> LodCtx<'a> {
             })
             .collect();
         LodCtx { lm, kind, rep_opaque, top, rank }
+    }
+
+    /// Lowest terrain top among the columns x0..x1, z0..z1 (inclusive ranges, world coords).
+    fn min_top(&self, tile: &Tile, x0: i32, x1: i32, z0: i32, z1: i32) -> i32 {
+        let mut m = i32::MAX;
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                let (lx, lz) = (x - tile.cx0 * 16, z - tile.cz0 * 16);
+                if lx < 0 || lz < 0 || lx as usize >= tile.dx || lz as usize >= tile.dz {
+                    continue;
+                }
+                m = m.min(self.top[lz as usize * tile.dx + lx as usize]);
+            }
+        }
+        m
     }
 
     /// Highest non-air block over the f x f footprint at world (x0, z0).
@@ -148,6 +178,9 @@ fn classify(tile: &Tile, ctx: &LodCtx, x0: i32, y0: i32, z0: i32, f: i32, clip: 
     }
     let (mut solid, mut fluid, mut total) = (0i32, 0i32, 0i32);
     let mut vis = false;
+    // side projections of solid/thin blocks (bit = row * f + column) and fluid columns
+    let (mut proj_x, mut proj_z, mut fcols) = (0u64, 0u64, 0u64);
+    let mut top_fluid = i32::MIN;
     let mut fluid_rep = AIR;
     // top solid layer, in scan order, without allocating (at most f*f = 64 entries)
     let mut top = [(0u16, [0i32; 3]); 64];
@@ -165,13 +198,18 @@ fn classify(tile: &Tile, ctx: &LodCtx, x0: i32, y0: i32, z0: i32, f: i32, clip: 
                 };
                 total += 1;
                 vis |= v;
+                let (lx, ly, lz) = ((x - x0) as u32, (y - y0) as u32, (z - z0) as u32);
                 match ctx.kind[s as usize] {
                     1 => {
                         fluid += 1;
                         fluid_rep = s;
+                        fcols |= 1 << (lz * f as u32 + lx);
+                        top_fluid = top_fluid.max(y);
                     }
-                    2 => {
+                    2 | 3 => {
                         solid += 1;
+                        proj_x |= 1 << (ly * f as u32 + lz);
+                        proj_z |= 1 << (ly * f as u32 + lx);
                         if y > top_y {
                             top_y = y;
                             nt = 0;
@@ -189,11 +227,19 @@ fn classify(tile: &Tile, ctx: &LodCtx, x0: i32, y0: i32, z0: i32, f: i32, clip: 
     if total == 0 {
         return Coarse { vis: closed, ..AIR_CELL };
     }
-    if (solid + fluid) * 8 < total * 3 {
-        return Coarse { vis, ..AIR_CELL };
+    let area = (f * f) as u32;
+    // water surface: at least half the columns hold fluid and it lies above the solids
+    let water = fcols.count_ones() * 2 >= area && top_fluid >= top_y;
+    let volume = (solid + fluid) * 8 >= total * 3;
+    // one-block-thick walls (glass, panes): keep the cell if they cover half of its side view
+    let wall = proj_x.count_ones() * 2 >= area || proj_z.count_ones() * 2 >= area;
+    if water || (volume && solid == 0) {
+        let continues = top_fluid == y0 + f - 1 && matches!(tile.cell(x0, y0 + f, z0), Cell::Block(s, _) if ctx.kind[s as usize] == 1);
+        let fluid_top = if continues { (y0 + f) as f32 } else { top_fluid as f32 + crate::mesh::FLUID_TOP };
+        return Coarse { class: Class::Fluid, rep: fluid_rep, at: [x0, y0, z0], opaque: false, vis, fluid_top };
     }
-    if fluid > solid {
-        return Coarse { class: Class::Fluid, rep: fluid_rep, at: [x0, y0, z0], opaque: false, vis };
+    if !(volume || wall) || nt == 0 {
+        return Coarse { vis, ..AIR_CELL };
     }
     // most common state of the top layer; ties -> smallest key rank; position = first in scan order
     let top = &top[..nt];
@@ -208,7 +254,7 @@ fn classify(tile: &Tile, ctx: &LodCtx, x0: i32, y0: i32, z0: i32, f: i32, clip: 
         }
     }
     let rep = best.0;
-    Coarse { class: Class::Solid, rep, at: best.1, opaque: ctx.rep_opaque[rep as usize], vis }
+    Coarse { class: Class::Solid, rep, at: best.1, opaque: ctx.rep_opaque[rep as usize], vis, fluid_top: 0.0 }
 }
 
 /// Unit face in block-local coordinates with the game's default UVs (one texture tile).
@@ -264,12 +310,29 @@ pub fn mesh_chunk_lod(tile: &Tile, baked: &[Baked], ctx: &LodCtx, cx: i32, cz: i
                 for d in Dir::ALL {
                     let (dx, dy, dz) = d.offset();
                     let nb = grid[gi(x + dx, y + dy, z + dz)];
-                    let show = match (c.class, nb.class) {
+                    if c.class == Class::Fluid {
+                        continue; // fluid faces are written exactly below
+                    }
+                    let mut show = match (c.class, nb.class) {
                         (_, Class::Air) => !cave_cull || nb.vis,
                         (Class::Solid, Class::Solid) => !nb.opaque && nb.rep != c.rep,
                         (Class::Solid, Class::Fluid) => !cave_cull || nb.vis,
                         (Class::Fluid, _) | (Class::Air, _) => false,
                     };
+                    // Chunk border: the neighbouring chunk may be shown at another LOD level (or in
+                    // full detail). Keep the side face wherever the real terrain next to it is lower
+                    // than this cell, so different levels never leave a crack.
+                    let border = (dx != 0 && (x + dx == 0 || x + dx == gx - 1)) || (dz != 0 && (z + dz == 0 || z + dz == gz - 1));
+                    if !show && border && c.class == Class::Solid && nb.class == Class::Solid {
+                        let (wx0, wy0, wz0) = (cx * 16 + (x - 1) * f, tile.min_y + (y - 1) * f, cz * 16 + (z - 1) * f);
+                        let m = match d {
+                            Dir::West => ctx.min_top(tile, cx * 16 - 1, cx * 16 - 1, wz0, wz0 + f - 1),
+                            Dir::East => ctx.min_top(tile, cx * 16 + 16, cx * 16 + 16, wz0, wz0 + f - 1),
+                            Dir::North => ctx.min_top(tile, wx0, wx0 + f - 1, cz * 16 - 1, cz * 16 - 1),
+                            _ => ctx.min_top(tile, wx0, wx0 + f - 1, cz * 16 + 16, cz * 16 + 16),
+                        };
+                        show = m < wy0 + f - 1;
+                    }
                     if !show {
                         continue;
                     }
@@ -332,6 +395,65 @@ pub fn mesh_chunk_lod(tile: &Tile, baked: &[Baked], ctx: &LodCtx, cx: i32, cz: i
                 continue;
             }
             buf.add(pc, sc, nrm);
+        }
+    }
+    // Fluid cells: exact faces at the real water level (not snapped to the coarse grid).
+    for y in 1..gy - 1 {
+        for z in 1..gz - 1 {
+            for x in 1..gx - 1 {
+                let c = grid[gi(x, y, z)];
+                if c.class != Class::Fluid {
+                    continue;
+                }
+                let b = &baked[c.rep as usize];
+                let mat = tint(b.fluid_tint, b.fluid_mat, c.at);
+                let (x0, z0) = (((x - 1) * f) as f32, ((z - 1) * f) as f32);
+                let y0 = (tile.min_y + (y - 1) * f) as f32;
+                let top = c.fluid_top.min(y0 + ff);
+                for d in Dir::ALL {
+                    if d == Dir::Down {
+                        continue;
+                    }
+                    let (dx, dy, dz) = d.offset();
+                    let nb = grid[gi(x + dx, y + dy, z + dz)];
+                    let (lo, hi) = match d {
+                        Dir::Up => {
+                            if nb.class == Class::Fluid || (cave_cull && !nb.vis && nb.class == Class::Air) {
+                                continue;
+                            }
+                            (top, top)
+                        }
+                        _ => {
+                            let lo = match nb.class {
+                                Class::Fluid => nb.fluid_top.max(y0),
+                                Class::Solid if nb.opaque => continue,
+                                Class::Air if cave_cull && !nb.vis => continue,
+                                _ => y0,
+                            };
+                            (lo, top)
+                        }
+                    };
+                    if d != Dir::Up && hi - lo < 1e-3 {
+                        continue;
+                    }
+                    let from = [x0.clamp(lo_x, hi_x), if d == Dir::Up { top } else { lo }, z0.clamp(lo_z, hi_z)];
+                    let to = [(x0 + ff).clamp(lo_x, hi_x), hi, (z0 + ff).clamp(lo_z, hi_z)];
+                    let pos = face_corners(d, from, to);
+                    let e1 = [pos[1][0] - pos[0][0], pos[1][1] - pos[0][1], pos[1][2] - pos[0][2]];
+                    let e2 = [pos[3][0] - pos[0][0], pos[3][1] - pos[0][1], pos[3][2] - pos[0][2]];
+                    let cr = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+                    if cr.iter().map(|v| v * v).sum::<f32>() < 1e-8 {
+                        continue;
+                    }
+                    // one texture tile per block, from the position (repeat-wrapped)
+                    let st = pos.map(|p| match d {
+                        Dir::Up => [p[0], -p[2]],
+                        Dir::North | Dir::South => [p[0], p[1]],
+                        _ => [p[2], p[1]],
+                    });
+                    out.entry(mat).or_default().add(pos, st, d.vec());
+                }
+            }
         }
     }
     out.retain(|_, m| m.quads > 0);
@@ -440,5 +562,58 @@ mod tests {
         let out = mesh_chunk_lod(&t, &baked, &LodCtx::new(&t, &baked, &m, &lm, &(0..baked.len()).map(|i| i.to_string()).collect::<Vec<_>>()), 0, 0, 8, Some(clip), false, true, None);
         let (lo, hi) = out[&1].extent();
         assert_eq!((lo[0], hi[0], lo[2], hi[2]), (0.0, 5.0, 0.0, 16.0));
+    }
+
+    /// A one-block-thick wall (16 wide, 16 high) survives at every LOD level.
+    #[test]
+    fn thin_wall_is_kept() {
+        let baked = vec![air(), cube(true, 1)];
+        let m = mats();
+        let lm: Vec<Option<LodMats>> = baked.iter().map(lod_mats).collect();
+        let mut t = Tile::new(0, 0, 1, 1, 0, 32);
+        for y in 0..16 {
+            for x in 0..16 {
+                let i = t.idx(x, y, 5);
+                t.blocks[i] = 1;
+            }
+        }
+        t.mark_all_visible();
+        let keys: Vec<String> = (0..baked.len()).map(|i| i.to_string()).collect();
+        for f in FACTORS {
+            let out = mesh_chunk_lod(&t, &baked, &LodCtx::new(&t, &baked, &m, &lm, &keys), 0, 0, f, None, false, false, None);
+            assert!(quads(&out) > 0, "wall vanished at f={f}");
+            let (lo, hi) = out[&1].extent();
+            assert_eq!((lo[0], hi[0], lo[1], hi[1]), (0.0, 16.0, 0.0, 16.0), "f={f}");
+        }
+    }
+
+    /// A lake (water from y 0..5 over a 1-block floor): LOD water surface at the real level.
+    #[test]
+    fn water_keeps_its_level() {
+        let mut water = air();
+        water.fluid = Fluid::Water;
+        water.fluid_mat = 2;
+        let baked = vec![air(), cube(true, 1), water];
+        let m = mats();
+        let lm: Vec<Option<LodMats>> = baked.iter().map(lod_mats).collect();
+        let mut t = Tile::new(0, 0, 1, 1, 0, 32);
+        for z in 0..16 {
+            for x in 0..16 {
+                let i = t.idx(x, 0, z);
+                t.blocks[i] = 1;
+                for y in 1..6 {
+                    let i = t.idx(x, y, z);
+                    t.blocks[i] = 2;
+                }
+            }
+        }
+        t.mark_all_visible();
+        let keys: Vec<String> = (0..baked.len()).map(|i| i.to_string()).collect();
+        for f in FACTORS {
+            let out = mesh_chunk_lod(&t, &baked, &LodCtx::new(&t, &baked, &m, &lm, &keys), 0, 0, f, None, false, false, None);
+            let w = &out[&2];
+            let top = w.points.iter().map(|p| p[1]).fold(f32::MIN, f32::max);
+            assert!((top - (5.0 + crate::mesh::FLUID_TOP)).abs() < 1e-4, "f={f}: water top {top}");
+        }
     }
 }

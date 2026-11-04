@@ -1,4 +1,4 @@
-# Dürer v0.1.9
+# Dürer v0.1.10
 
 Fast, multithreaded CLI that exports Minecraft Java worlds (1.18+, tested with 26.1.2 /
 DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) for Blender (Cycles).
@@ -8,7 +8,7 @@ DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) f
 Requires Rust ≥ 1.96 (openusd's MSRV; tested with cargo 1.99.1).
 
 ```bash
-cd Versions/v0.1.9
+cd Versions/v0.1.10
 cargo build --release
 cp target/release/duerer bin/
 cargo test --release          # 46 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent

@@ -30,6 +30,7 @@ def main():
     ap.add_argument("--eye", required=True, type=vec)
     ap.add_argument("--target", required=True, type=vec)
     ap.add_argument("--lens", type=float, default=24.0)
+    ap.add_argument("--base", default="world.usda", help="layer to put the selection over (world_cycles.usda for Cycles)")
     a = ap.parse_args()
 
     stage = Usd.Stage.Open(a.stage)
@@ -53,7 +54,7 @@ def main():
     view_path = os.path.join(out_dir, "view_%s.usda" % a.name)
     v = Sdf.Layer.CreateNew(view_path)
     v.subLayerPaths.append("./lod_%s.usda" % a.name)
-    v.subLayerPaths.append("./world.usda")
+    v.subLayerPaths.append("./" + a.base)
     v.defaultPrim = "World"
     v.Save()
     print("levels (index: chunks):", sw.histogram())

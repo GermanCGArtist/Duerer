@@ -418,6 +418,19 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
 
     let mats = &baker.mats;
     total_bytes += usd::write_materials(&o.out.join("materials.usda"), &mats.list, o.water_opacity)?;
+    total_bytes += usd::write_cycles_materials(&o.out.join("materials_cycles.usda"), &mats.list, o.water_opacity)?;
+    {
+        // Sun + sky (UsdLux) so viewers do not fall back to a flat camera headlight. UsdLux units:
+        // Hydra delegates scale DistantLight intensity by ~4 and other lights by pi (hdCycles light.cpp),
+        // so sun 1.0 / sky 0.25 match the Blender script's sun 3.5 / background 0.8.
+        let lights = "#usda 1.0\n(\n    defaultPrim = \"World\"\n    metersPerUnit = 1\n    upAxis = \"Y\"\n)\n\nover \"World\"\n{\n    def Scope \"Lights\"\n    {\n        def DistantLight \"Sun\"\n        {\n            float inputs:angle = 1\n            color3f inputs:color = (1, 0.96, 0.9)\n            float inputs:intensity = 1\n            float3 xformOp:rotateXYZ = (-50, 35, 0)\n            uniform token[] xformOpOrder = [\"xformOp:rotateXYZ\"]\n        }\n\n        def DomeLight \"Sky\"\n        {\n            color3f inputs:color = (0.55, 0.7, 0.95)\n            float inputs:intensity = 0.25\n        }\n    }\n}\n";
+        std::fs::write(o.out.join("lights.usda"), lights)?;
+        total_bytes += lights.len() as u64;
+        let mut w = String::from("#usda 1.0\n(\n    defaultPrim = \"World\"\n    metersPerUnit = 1\n    upAxis = \"Y\"\n    doc = \"Open this instead of world.usda in renderers that use the Cycles Hydra delegate (native Cycles materials, sun + sky).\"\n    subLayers = [\n        @./lights.usda@,\n        @./materials_cycles.usda@,\n        @./world.usda@\n    ]\n)\n");
+        w.push('\n');
+        std::fs::write(o.out.join("world_cycles.usda"), &w)?;
+        total_bytes += w.len() as u64;
+    }
     let mut root_refs = vec!["./materials.usda".to_string()];
     let mut sublayers = String::new();
     if o.lod {

@@ -79,6 +79,34 @@ class _Live(object):
 
 _LIVE = _Live()
 
+# Cycles presets (usdview's Hydra Settings dialog does not scroll on small screens).
+_PRESETS = {
+    "preview": {"cycles:samples": 16, "cycles:integrator:max_bounce": 3, "cycles:integrator:transparent_max_bounce": 16},
+    "interactive": {"cycles:samples": 64, "cycles:integrator:max_bounce": 6, "cycles:integrator:transparent_max_bounce": 32},
+    "final": {"cycles:samples": 512, "cycles:integrator:max_bounce": 12, "cycles:integrator:transparent_max_bounce": 64},
+}
+
+
+def _stage_view(api):
+    # usdview keeps the viewport private; UsdviewApi has no setter for renderer settings.
+    return getattr(api, "_UsdviewApi__appController")._stageView
+
+
+def _apply_preset(name):
+    def run(api):
+        view = _stage_view(api)
+        for k, v in _PRESETS[name].items():
+            view.SetRendererSetting(k, v)
+        # use the stage's sun + sky (lights.usda) instead of usdview's flat camera headlight
+        try:
+            api.dataModel.viewSettings.ambientLightOnly = False
+        except Exception:
+            pass
+        dev = view.GetRendererSetting("cycles:device")
+        _status(api, "Cycles preset '%s' applied (device: %s)" % (name, dev))
+
+    return run
+
 
 class DuererLodContainer(PluginContainer):
     def registerPlugins(self, plugRegistry, usdviewApi):
@@ -88,6 +116,10 @@ class DuererLodContainer(PluginContainer):
             "DuererLodContainer.once", "Apply LOD at current camera", _LIVE.once, "Evaluate the UsdLod heuristics once")
         self._clear = plugRegistry.registerCommandPlugin(
             "DuererLodContainer.clear", "Clear LOD overrides", _LIVE.clear, "Back to the exported static selection")
+        self._presets = [
+            plugRegistry.registerCommandPlugin("DuererLodContainer.cycles_" + n, "Cycles: %s (%d samples)" % (n, p["cycles:samples"]), _apply_preset(n), "Set Cycles render settings")
+            for n, p in _PRESETS.items()
+        ]
 
     def configureView(self, plugRegistry, plugUIBuilder):
         menu = plugUIBuilder.findOrCreateMenu("Dürer LOD")
@@ -95,6 +127,9 @@ class DuererLodContainer(PluginContainer):
         menu.addItem(self._once)
         menu.addSeparator()
         menu.addItem(self._clear)
+        menu.addSeparator()
+        for p in self._presets:
+            menu.addItem(p)
         import sys
         sys.stderr.write("Duerer LOD plugin: menu 'Dürer LOD' ready\n")
 

@@ -1,4 +1,4 @@
-# Dürer v0.1.9 – Notes
+# Dürer v0.1.10 – Notes
 
 (Earlier notes carried over; version additions at the end.)
 
@@ -484,3 +484,34 @@ Requested by the user; these changes are in the home folder, not in `duerrer/`:
 * Known: hdCycles ignores `opacityThreshold` (cutouts become soft alpha); textures are linear-filtered;
   the export has no lights, so Cycles uses default lighting (no sky).
 * `tools/usdview_lod.sh` uses `~/USD-onetbb` + Cycles automatically when present (override: `DUERER_USD`).
+
+## v0.1.10 additions (2026-11-05): Cycles look and speed, LOD walls and seams
+
+### Cycles in usdview
+* **CPU only by default:** hdCycles picks its device from the render setting `cycles:device` or the env var
+  `CYCLES_DEVICE` and falls back to CPU. The launcher now sets `CYCLES_DEVICE=METAL`. Same 960-px view:
+  CPU 124 s, Metal 35 s (first Metal use: ~4 min kernel compile, cached afterwards).
+* **Materials:** hdCycles' UsdPreviewSurface translation (2026-10) ignores `opacityThreshold`, maps
+  `emissiveColor` to the old socket name `emission` (so the connection is dropped; current name
+  `emission_color`), ignores UsdUVTexture `scale`, and filters textures linearly. New `materials_cycles.usda`
+  adds a native network per material (`outputs:cycles:surface`: `cycles_uvmap` → `cycles_image_texture`
+  [interpolation closest] → `cycles_principled_bsdf`, cutout = `cycles_math greater_than 0.5` on alpha,
+  emission texture + `emission_strength`, water transmission). It is a separate layer because `cycles_*`
+  ids are not in USD's Sdr registry (UsdValidation `MissingShaderIdInRegistry`); `world.usda` stays valid.
+* **Lighting:** without scene lights usdview/usdrecord use a camera headlight → flat, washed-out image.
+  `lights.usda` (sun DistantLight + sky DomeLight). Units: hdCycles multiplies DistantLight intensity by 4
+  and other lights by π, so sun 1.0 / sky 0.25 ≈ Blender sun 3.5–4 / background 0.8.
+* `world_cycles.usda` = [lights, materials_cycles, world]; the launcher opens it automatically with Cycles.
+* usdview's Hydra Settings dialog does not scroll; the Dürer LOD menu has Cycles presets instead.
+
+### LOD fixes
+* **One-block walls** (glass facades, panes): cells are kept if solid blocks cover ≥ 1/2 of the cell's
+  side view along x or z (bitmask projections), not only by volume. Panes, bars, fences count as "thin
+  solid" (cullface quads, ≥ 12 px tall); flat decor (carpets, rails) and plants still do not.
+* **Water seams:** fluid cells keep the real surface height (top fluid block + 14/16, or the cell top when
+  water continues above) and are written exactly instead of snapped to the coarse grid; a cell is water if
+  ≥ 1/2 of its columns hold fluid above the solids, so lake surfaces survive at every level. LOD and
+  full-detail water meet at the same height.
+* **Terrain cracks:** at chunk borders a coarse side face is kept wherever the real neighbouring terrain is
+  lower than the cell, so neighbouring chunks at another level never leave a gap.
+* Unit tests: wall kept at f=2/4/8 with exact extents; LOD water top = 5 + 14/16 at every level.

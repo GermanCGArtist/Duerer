@@ -19,5 +19,17 @@ if [[ "$USD_ROOT" == "$HOME/USD-onetbb" && -f "$HOME/cycles-src/install-onetbb/h
   PLUG="$PLUG:$HOME/cycles-src/install-onetbb/hydra"
 fi
 export PXR_PLUGINPATH_NAME="$PLUG"
-echo "usdview from $USD_ROOT, plugins: $PLUG" >&2
-exec "$USD_ROOT/bin/usdview" "$@"
+# Cycles picks its device once, when the renderer starts; without this it renders on the CPU.
+export CYCLES_DEVICE="${CYCLES_DEVICE:-METAL}"
+echo "usdview from $USD_ROOT, plugins: $PLUG, Cycles device: $CYCLES_DEVICE" >&2
+# With Cycles available, open world_cycles.usda (native Cycles materials) instead of world.usda.
+ARGS=("$@")
+if [[ "$PXR_PLUGINPATH_NAME" == *cycles* ]]; then
+  for i in {1..${#ARGS}}; do
+    if [[ "${ARGS[$i]}" == *world.usda && -f "${ARGS[$i]:h}/world_cycles.usda" ]]; then
+      ARGS[$i]="${ARGS[$i]:h}/world_cycles.usda"
+      echo "opening ${ARGS[$i]} (Cycles materials layered over world.usda)" >&2
+    fi
+  done
+fi
+exec "$USD_ROOT/bin/usdview" "${ARGS[@]}"

@@ -1,5 +1,13 @@
 # Dürer changelog
 
+## v0.1.10 (2026-11-05)
+
+* **Cycles in usdview:** GPU (Metal) via the launcher; native Cycles materials (pixel-sharp textures,
+  real cutouts, working emission) in `materials_cycles.usda`; sun + sky in `lights.usda`;
+  `world_cycles.usda` combines them. Cycles presets in the Dürer LOD menu.
+* **LOD:** one-block walls and panes are kept; water keeps its real level (no seams between levels);
+  border faces close cracks between chunks at different levels. 48 tests.
+
 ## v0.1.9 (2026-11-04)
 
 * **LODs use the OpenUSD UsdLod schema** (LOD root + item children + `LODDistanceHeuristic` per chunk)
