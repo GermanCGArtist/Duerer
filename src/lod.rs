@@ -71,20 +71,93 @@ fn structural(b: &Baked) -> bool {
     !b.quads.is_empty() && b.full_geom.iter().any(|&g| g)
 }
 
+/// Per-tile lookup data for LOD classification, built once per tile.
+pub struct LodCtx<'a> {
+    pub lm: &'a [Option<LodMats>],
+    /// per state: 0 = neither, 1 = fluid, 2 = solid candidate (structural with LOD materials)
+    kind: Vec<u8>,
+    /// per state: all LOD face materials opaque
+    rep_opaque: Vec<bool>,
+    /// per tile column (x + z * dx): highest y of any non-air block, i32::MIN if none
+    top: Vec<i32>,
+    /// per state: rank of its key (name + properties) for run-independent tie-breaks.
+    /// (State ids depend on the parallel load order, so they must not decide ties.)
+    rank: Vec<u32>,
+}
+
+impl<'a> LodCtx<'a> {
+    pub fn new(tile: &Tile, baked: &[Baked], mats: &Materials, lm: &'a [Option<LodMats>], keys: &[String]) -> Self {
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+        let mut rank = vec![0u32; keys.len()];
+        for (r, &i) in order.iter().enumerate() {
+            rank[i] = r as u32;
+        }
+        let kind = baked
+            .iter()
+            .zip(lm)
+            .map(|(b, m)| {
+                if b.fluid != Fluid::None && !structural(b) {
+                    1
+                } else if structural(b) && m.is_some() {
+                    2
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let rep_opaque = lm.iter().map(|m| m.map(|m| m.iter().flatten().all(|(mat, _)| mats.kind(*mat) == MatKind::Opaque)).unwrap_or(false)).collect();
+        let (dx, dz, h) = (tile.dx, tile.dz, tile.height);
+        let top = (0..dx * dz)
+            .map(|c| {
+                let (x, z) = (c % dx, c / dx);
+                (0..h).rev().find(|&y| tile.blocks[tile.idx(x, y, z)] != AIR).map(|y| tile.min_y + y as i32).unwrap_or(i32::MIN)
+            })
+            .collect();
+        LodCtx { lm, kind, rep_opaque, top, rank }
+    }
+
+    /// Highest non-air block over the f x f footprint at world (x0, z0).
+    fn max_top(&self, tile: &Tile, x0: i32, z0: i32, f: i32) -> i32 {
+        let mut m = i32::MIN;
+        for z in z0..z0 + f {
+            let lz = z - tile.cz0 * 16;
+            if lz < 0 || lz as usize >= tile.dz {
+                continue;
+            }
+            for x in x0..x0 + f {
+                let lx = x - tile.cx0 * 16;
+                if lx < 0 || lx as usize >= tile.dx {
+                    continue;
+                }
+                m = m.max(self.top[lz as usize * tile.dx + lx as usize]);
+            }
+        }
+        m
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn classify(tile: &Tile, baked: &[Baked], mats: &Materials, lm: &[Option<LodMats>], x0: i32, y0: i32, z0: i32, f: i32, clip: Option<Clip>, closed: bool) -> Coarse {
+fn classify(tile: &Tile, ctx: &LodCtx, x0: i32, y0: i32, z0: i32, f: i32, clip: Option<Clip>, closed: bool) -> Coarse {
+    let in_clip = |x: i32, z: i32| clip.is_none_or(|c| x >= c.x1 && x <= c.x2 && z >= c.z1 && z <= c.z2);
+    // Fast path: the whole cell is above every block of its footprint -> air, visible from the sky
+    // (exactly what the per-block loop would conclude).
+    if y0 > ctx.max_top(tile, x0, z0, f) && y0 >= tile.min_y {
+        let any = (z0..z0 + f).any(|z| (x0..x0 + f).any(|x| in_clip(x, z)));
+        return if any { AIR_CELL } else { Coarse { vis: closed, ..AIR_CELL } };
+    }
     let (mut solid, mut fluid, mut total) = (0i32, 0i32, 0i32);
     let mut vis = false;
     let mut fluid_rep = AIR;
-    let mut top: Vec<(u16, [i32; 3])> = Vec::new();
+    // top solid layer, in scan order, without allocating (at most f*f = 64 entries)
+    let mut top = [(0u16, [0i32; 3]); 64];
+    let mut nt = 0usize;
     let mut top_y = i32::MIN;
     for y in y0..y0 + f {
         for z in z0..z0 + f {
             for x in x0..x0 + f {
-                if let Some(c) = clip {
-                    if x < c.x1 || x > c.x2 || z < c.z1 || z > c.z2 {
-                        continue;
-                    }
+                if !in_clip(x, z) {
+                    continue;
                 }
                 let (s, v) = match tile.cell(x, y, z) {
                     Cell::Below => continue,
@@ -92,19 +165,23 @@ fn classify(tile: &Tile, baked: &[Baked], mats: &Materials, lm: &[Option<LodMats
                 };
                 total += 1;
                 vis |= v;
-                let b = &baked[s as usize];
-                if b.fluid != Fluid::None && !structural(b) {
-                    fluid += 1;
-                    fluid_rep = s;
-                } else if structural(b) && lm[s as usize].is_some() {
-                    solid += 1;
-                    if y > top_y {
-                        top_y = y;
-                        top.clear();
+                match ctx.kind[s as usize] {
+                    1 => {
+                        fluid += 1;
+                        fluid_rep = s;
                     }
-                    if y == top_y {
-                        top.push((s, [x, y, z]));
+                    2 => {
+                        solid += 1;
+                        if y > top_y {
+                            top_y = y;
+                            nt = 0;
+                        }
+                        if y == top_y {
+                            top[nt] = (s, [x, y, z]);
+                            nt += 1;
+                        }
                     }
+                    _ => {}
                 }
             }
         }
@@ -118,20 +195,20 @@ fn classify(tile: &Tile, baked: &[Baked], mats: &Materials, lm: &[Option<LodMats
     if fluid > solid {
         return Coarse { class: Class::Fluid, rep: fluid_rep, at: [x0, y0, z0], opaque: false, vis };
     }
-    // most common state of the top layer; ties -> smallest id (deterministic)
-    top.sort_by_key(|t| t.0);
+    // most common state of the top layer; ties -> smallest key rank; position = first in scan order
+    let top = &top[..nt];
     let mut best = (top[0].0, top[0].1, 0usize);
-    let mut i = 0;
-    while i < top.len() {
-        let j = top[i..].iter().position(|t| t.0 != top[i].0).map(|p| i + p).unwrap_or(top.len());
-        if j - i > best.2 {
-            best = (top[i].0, top[i].1, j - i);
+    for (i, &(st, pos)) in top.iter().enumerate() {
+        if top[..i].iter().any(|t| t.0 == st) {
+            continue; // counted with its first occurrence
         }
-        i = j;
+        let n = top.iter().filter(|t| t.0 == st).count();
+        if n > best.2 || (n == best.2 && ctx.rank[st as usize] < ctx.rank[best.0 as usize]) {
+            best = (st, pos, n);
+        }
     }
     let rep = best.0;
-    let opaque = lm[rep as usize].map(|m| m.iter().flatten().all(|(mat, _)| mats.kind(*mat) == MatKind::Opaque)).unwrap_or(false);
-    Coarse { class: Class::Solid, rep, at: best.1, opaque, vis }
+    Coarse { class: Class::Solid, rep, at: best.1, opaque: ctx.rep_opaque[rep as usize], vis }
 }
 
 /// Unit face in block-local coordinates with the game's default UVs (one texture tile).
@@ -145,7 +222,7 @@ fn unit_face(d: Dir) -> ([[f32; 3]; 4], [[f32; 2]; 4]) {
 
 /// LOD mesh of one chunk at factor `f`.
 #[allow(clippy::too_many_arguments)]
-pub fn mesh_chunk_lod(tile: &Tile, baked: &[Baked], mats: &Materials, lm: &[Option<LodMats>], cx: i32, cz: i32, f: i32, clip: Option<Clip>, cave_cull: bool, closed: bool, tints: Option<&TintCtx>) -> BTreeMap<u32, MeshBuf> {
+pub fn mesh_chunk_lod(tile: &Tile, baked: &[Baked], ctx: &LodCtx, cx: i32, cz: i32, f: i32, clip: Option<Clip>, cave_cull: bool, closed: bool, tints: Option<&TintCtx>) -> BTreeMap<u32, MeshBuf> {
     let n = 16 / f;
     let ny = (tile.height as i32 + f - 1) / f;
     // coarse grid with a one-cell margin for neighbour lookups
@@ -164,7 +241,7 @@ pub fn mesh_chunk_lod(tile: &Tile, baked: &[Baked], mats: &Materials, lm: &[Opti
                     AIR_CELL
                 } else {
                     // open edges: like the full mesh, look at the real world beyond the box
-                    classify(tile, baked, mats, lm, wx, wy, wz, f, if closed { clip } else { None }, closed)
+                    classify(tile, ctx, wx, wy, wz, f, if closed { clip } else { None }, closed)
                 };
             }
         }
@@ -201,7 +278,7 @@ pub fn mesh_chunk_lod(tile: &Tile, baked: &[Baked], mats: &Materials, lm: &[Opti
                             let b = &baked[c.rep as usize];
                             tint(b.fluid_tint, b.fluid_mat, c.at)
                         }
-                        _ => match lm[c.rep as usize].and_then(|m| m[d as usize]) {
+                        _ => match ctx.lm[c.rep as usize].and_then(|m| m[d as usize]) {
                             Some((m, t)) => tint(t, m, c.at),
                             None => continue,
                         },
@@ -322,7 +399,7 @@ mod tests {
         }
         t.mark_all_visible();
         for f in FACTORS {
-            let out = mesh_chunk_lod(&t, &baked, &m, &lm, 0, 0, f, None, false, false, None);
+            let out = mesh_chunk_lod(&t, &baked, &LodCtx::new(&t, &baked, &m, &lm, &(0..baked.len()).map(|i| i.to_string()).collect::<Vec<_>>()), 0, 0, f, None, false, false, None);
             let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
             for b in out.values() {
                 let (a, c) = b.extent();
@@ -349,7 +426,7 @@ mod tests {
         let i = t.idx(3, 3, 3);
         t.blocks[i] = 1;
         t.mark_all_visible();
-        assert_eq!(quads(&mesh_chunk_lod(&t, &baked, &m, &lm, 0, 0, 2, None, false, false, None)), 0);
+        assert_eq!(quads(&mesh_chunk_lod(&t, &baked, &LodCtx::new(&t, &baked, &m, &lm, &(0..baked.len()).map(|i| i.to_string()).collect::<Vec<_>>()), 0, 0, 2, None, false, false, None)), 0);
         // solid 16^3 chunk clipped to x 0..4 (not aligned to f = 8): geometry clamped to the clip
         for y in 0..16 {
             for z in 0..16 {
@@ -360,7 +437,7 @@ mod tests {
             }
         }
         let clip = Clip { x1: 0, z1: 0, x2: 4, z2: 15 };
-        let out = mesh_chunk_lod(&t, &baked, &m, &lm, 0, 0, 8, Some(clip), false, true, None);
+        let out = mesh_chunk_lod(&t, &baked, &LodCtx::new(&t, &baked, &m, &lm, &(0..baked.len()).map(|i| i.to_string()).collect::<Vec<_>>()), 0, 0, 8, Some(clip), false, true, None);
         let (lo, hi) = out[&1].extent();
         assert_eq!((lo[0], hi[0], lo[2], hi[2]), (0.0, 5.0, 0.0, 16.0));
     }

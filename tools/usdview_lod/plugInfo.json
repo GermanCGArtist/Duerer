@@ -1,0 +1,16 @@
+{
+    "Plugins": [
+        {
+            "Type": "python",
+            "Name": "duererLod",
+            "Info": {
+                "Types": {
+                    "duererLod.DuererLodContainer": {
+                        "bases": ["pxr.Usdviewq.plugin.PluginContainer"],
+                        "displayName": "Duerer LOD"
+                    }
+                }
+            }
+        }
+    ]
+}

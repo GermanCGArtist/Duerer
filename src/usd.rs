@@ -140,15 +140,30 @@ pub fn write_layer(path: &Path, text: String, format: LayerFormat) -> Result<u64
 /// One LOD variant of a chunk: name ("full", "lod1", ...) and its meshes.
 pub type Variant<'a> = (&'a str, Vec<(&'a Material, &'a MeshBuf)>);
 
+/// Camera-distance thresholds (blocks) where lod1, lod2, lod3 start (UsdLod distance heuristic).
+pub type LodThresholds = [f32; 3];
+
+/// Heuristic centre (chunk-local): chunk middle in x/z, middle of the full-detail geometry in y.
+fn lod_center(variants: &[Variant]) -> [f32; 3] {
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for (_, m) in &variants[0].1 {
+        let (a, b) = m.extent();
+        lo = lo.min(a[1]);
+        hi = hi.max(b[1]);
+    }
+    let y = if lo <= hi { (lo + hi) / 2.0 } else { 0.0 };
+    [8.0, y, 8.0]
+}
+
 /// Write one chunk layer. USDC is authored directly as SdfData (no text round trip);
 /// USDA is written as text. Both describe exactly the same layer (unit-tested).
 /// With a single variant the meshes sit directly under the chunk prim (no variant set);
 /// with several, they live in the variant set "lod" (first variant = default selection).
-pub fn write_chunk_layer(path: &Path, cx: i32, cz: i32, variants: &[Variant], format: LayerFormat) -> Result<u64> {
+pub fn write_chunk_layer(path: &Path, cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds, format: LayerFormat) -> Result<u64> {
     match format {
-        LayerFormat::Usda => write_layer(path, chunk_text(cx, cz, variants), LayerFormat::Usda),
+        LayerFormat::Usda => write_layer(path, chunk_text(cx, cz, variants, lod), LayerFormat::Usda),
         LayerFormat::Usdc => {
-            let data = chunk_data(cx, cz, variants)?;
+            let data = chunk_data(cx, cz, variants, lod)?;
             let usdc = openusd::sdf::LayerRegistry::find_by_id("usdc").ok_or_else(|| anyhow::anyhow!("openusd: no usdc format"))?;
             // Encode in memory: the crate writer seeks back to patch offsets, and every seek would
             // flush a BufWriter (many tiny write syscalls). One write at the end instead.
@@ -245,7 +260,7 @@ mod data {
 /// The chunk layer as openusd SdfData, field for field what openusd's USDA parser produces
 /// from `chunk_text` (same spec types, field names, value types, child order; -0.0 written as 0
 /// like the text writer does).
-pub fn chunk_data(cx: i32, cz: i32, variants: &[Variant]) -> Result<openusd::sdf::Data> {
+pub fn chunk_data(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) -> Result<openusd::sdf::Data> {
     use data::*;
     let mut d = Data::new();
     let root = sp("/")?;
@@ -271,6 +286,8 @@ pub fn chunk_data(cx: i32, cz: i32, variants: &[Variant]) -> Result<openusd::sdf
     if variants.len() == 1 {
         let names: Vec<&str> = variants[0].1.iter().map(|(m, _)| m.name.as_str()).collect();
         set(&mut d, &c, "primChildren", toks(&names));
+    } else {
+        set(&mut d, &c, "primChildren", toks(&["Lod", "LodDistance"]));
     }
     set(&mut d, &c, "propertyChildren", toks(&["xformOp:translate", "xformOpOrder"]));
     attr(&mut d, &sp(&format!("{cpath}.xformOp:translate"))?, "double3", Value::Vec3d(Vec3d { x: (cx * 16) as f64, y: 0.0, z: (cz * 16) as f64 }), None, false);
@@ -281,27 +298,45 @@ pub fn chunk_data(cx: i32, cz: i32, variants: &[Variant]) -> Result<openusd::sdf
             mesh(&mut d, &format!("{cpath}/{}", mat.name), mat, m)?;
         }
     } else {
-        set(&mut d, &c, "variantSelection", Value::VariantSelectionMap([("lod".to_string(), variants[0].0.to_string())].into_iter().collect()));
-        set(&mut d, &c, "variantSetChildren", toks(&["lod"]));
-        let mut vs = ListOp::<String>::default();
-        vs.prepended_items = vec!["lod".to_string()];
-        set(&mut d, &c, "variantSetNames", Value::StringListOp(vs));
-        let vset = sp(&format!("{cpath}{{lod=}}"))?;
-        d.create_spec(vset.clone(), SpecType::VariantSet);
+        // UsdLod: LOD root "Lod" whose children are the LOD items (index 0 = full detail),
+        // plus a distance heuristic. Legacy renderers see only the visible default item.
+        let lp = format!("{cpath}/Lod");
+        let lpath = sp(&lp)?;
+        prim(&mut d, &lpath, "Xform");
+        let mut api = ListOp::<Token>::default();
+        api.prepended_items = vec![Token::from("LODRootAPI")];
+        set(&mut d, &lpath, "apiSchemas", Value::TokenListOp(api));
         let vnames: Vec<&str> = variants.iter().map(|v| v.0).collect();
-        set(&mut d, &vset, "variantChildren", toks(&vnames));
-        for (vname, meshes) in variants {
-            let vp = format!("{cpath}{{lod={vname}}}");
-            let vpath = sp(&vp)?;
-            d.create_spec(vpath.clone(), SpecType::Variant);
+        set(&mut d, &lpath, "primChildren", toks(&vnames));
+        set(&mut d, &lpath, "propertyChildren", toks(&["lod:default:index", "lod:heuristics"]));
+        attr(&mut d, &sp(&format!("{lp}.lod:default:index"))?, "int", Value::Int(0), None, false);
+        let rel = sp(&format!("{lp}.lod:heuristics"))?;
+        d.create_spec(rel.clone(), SpecType::Relationship);
+        set(&mut d, &rel, "targetPaths", Value::PathListOp(ListOp::explicit([sp(&format!("{cpath}/LodDistance"))?])));
+        set(&mut d, &rel, "variability", Value::Variability(Variability::Uniform));
+        for (i, (vname, meshes)) in variants.iter().enumerate() {
+            let ip = format!("{lp}/{vname}");
+            let ipath = sp(&ip)?;
+            prim(&mut d, &ipath, "Xform");
             if !meshes.is_empty() {
                 let names: Vec<&str> = meshes.iter().map(|(m, _)| m.name.as_str()).collect();
-                set(&mut d, &vpath, "primChildren", toks(&names));
+                set(&mut d, &ipath, "primChildren", toks(&names));
+            }
+            if i > 0 {
+                set(&mut d, &ipath, "propertyChildren", toks(&["visibility"]));
+                attr(&mut d, &sp(&format!("{ip}.visibility"))?, "token", tok("invisible"), None, false);
             }
             for (mat, m) in meshes {
-                mesh(&mut d, &format!("{vp}{}", mat.name), mat, m)?;
+                mesh(&mut d, &format!("{ip}/{}", mat.name), mat, m)?;
             }
         }
+        let hp = format!("{cpath}/LodDistance");
+        let hpath = sp(&hp)?;
+        prim(&mut d, &hpath, "LODDistanceHeuristic");
+        set(&mut d, &hpath, "propertyChildren", toks(&["center", "lod:domain", "thresholds"]));
+        attr(&mut d, &sp(&format!("{hp}.center"))?, "point3f", Value::Vec3f({ let c = lod_center(variants); Vec3f { x: c[0], y: c[1], z: c[2] } }), None, false);
+        attr(&mut d, &sp(&format!("{hp}.lod:domain"))?, "token", tok("imaging"), None, true);
+        attr(&mut d, &sp(&format!("{hp}.thresholds"))?, "float[]", Value::FloatVec(lod.to_vec()), None, true);
     }
     Ok(d)
 }
@@ -332,15 +367,14 @@ fn mesh_text(s: &mut String, mat: &Material, m: &MeshBuf) {
 }
 
 /// Chunk layer as USDA text (the reference for `chunk_data`).
-pub fn chunk_text(cx: i32, cz: i32, variants: &[Variant]) -> String {
+pub fn chunk_text(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) -> String {
     let quads: usize = variants.iter().flat_map(|v| v.1.iter()).map(|(_, m)| m.quads).sum();
     let mut s = String::with_capacity(4096 + quads * 60);
     header(&mut s, "");
     let name = format!("c_{}_{}", prim_coord(cx), prim_coord(cz));
-    let vmeta = if variants.len() > 1 { format!("            variants = {{\n                string lod = \"{}\"\n            }}\n            prepend variantSets = \"lod\"\n", variants[0].0) } else { String::new() };
     let _ = write!(
         s,
-        "def Xform \"World\"\n{{\n    def Scope \"Chunks\"\n    {{\n        def Xform \"{name}\" (\n            customData = {{\n                int chunkX = {cx}\n                int chunkZ = {cz}\n            }}\n{vmeta}        )\n        {{\n            double3 xformOp:translate = ({}, 0, {})\n            uniform token[] xformOpOrder = [\"xformOp:translate\"]\n",
+        "def Xform \"World\"\n{{\n    def Scope \"Chunks\"\n    {{\n        def Xform \"{name}\" (\n            customData = {{\n                int chunkX = {cx}\n                int chunkZ = {cz}\n            }}\n        )\n        {{\n            double3 xformOp:translate = ({}, 0, {})\n            uniform token[] xformOpOrder = [\"xformOp:translate\"]\n",
         cx * 16,
         cz * 16
     );
@@ -349,15 +383,24 @@ pub fn chunk_text(cx: i32, cz: i32, variants: &[Variant]) -> String {
             mesh_text(&mut s, mat, m);
         }
     } else {
-        s.push_str("            variantSet \"lod\" = {\n");
-        for (vname, meshes) in variants {
-            let _ = writeln!(s, "                \"{vname}\" {{");
+        let _ = write!(s, "\n            def Xform \"Lod\" (\n                prepend apiSchemas = [\"LODRootAPI\"]\n            )\n            {{\n                int lod:default:index = 0\n                rel lod:heuristics = </World/Chunks/{name}/LodDistance>\n");
+        for (i, (vname, meshes)) in variants.iter().enumerate() {
+            let _ = writeln!(s, "\n                def Xform \"{vname}\"\n                {{");
+            if i > 0 {
+                s.push_str("                    token visibility = \"invisible\"\n");
+            }
             for (mat, m) in meshes {
                 mesh_text(&mut s, mat, m);
             }
             s.push_str("                }\n");
         }
         s.push_str("            }\n");
+        let c = lod_center(variants);
+        let _ = write!(
+            s,
+            "\n            def LODDistanceHeuristic \"LodDistance\"\n            {{\n                point3f center = ({}, {}, {})\n                uniform token lod:domain = \"imaging\"\n                uniform float[] thresholds = [{}, {}, {}]\n            }}\n",
+            c[0], c[1], c[2], lod[0], lod[1], lod[2]
+        );
     }
     s.push_str("        }\n    }\n}\n");
     s
@@ -472,8 +515,8 @@ mod tests {
         let one: [Variant; 1] = [("full", vec![(&ma, &a), (&mb, &b)])];
         let lods: [Variant; 3] = [("full", vec![(&ma, &a), (&mb, &b)]), ("lod1", vec![(&mb, &b)]), ("lod2", vec![])];
         for meshes in [&one[..], &lods[..]] {
-        let direct = chunk_data(-3, 17, meshes).unwrap();
-        let text = chunk_text(-3, 17, meshes);
+        let direct = chunk_data(-3, 17, meshes, [256.0, 512.0, 1024.0]).unwrap();
+        let text = chunk_text(-3, 17, meshes, [256.0, 512.0, 1024.0]);
         let parsed = LayerRegistry::find_by_id("usda").unwrap().read_bytes(text.into_bytes().into(), "t.usda").unwrap();
         let mut pa = parsed.spec_paths();
         let mut pb = direct.spec_paths();

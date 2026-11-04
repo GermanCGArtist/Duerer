@@ -1,4 +1,4 @@
-# Dürer v0.1.8
+# Dürer v0.1.9
 
 Fast, multithreaded CLI that exports Minecraft Java worlds (1.18+, tested with 26.1.2 /
 DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) for Blender (Cycles).
@@ -8,7 +8,7 @@ DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) f
 Requires Rust ≥ 1.96 (openusd's MSRV; tested with cargo 1.99.1).
 
 ```bash
-cd Versions/v0.1.8
+cd Versions/v0.1.9
 cargo build --release
 cp target/release/duerer bin/
 cargo test --release          # 46 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
@@ -75,13 +75,19 @@ duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x
   × level/15, with a boost of up to 30× for small glowing areas. Implemented with UsdUVTexture `scale` on
   an `_emit.png` texture; Blender 5.3 turns that into a multiply node. Night scenes: `blender_render.py …
   night=0.03 exposure=1.5`.
-* **LODs (since v0.1.8, opt-in with `--lod`):** every chunk layer gets a USD variant set `lod` with
-  `full`, `lod1`, `lod2`, `lod3` (the chunk re-voxelised at 2×, 4×, 8× blocks per cell, real textures at one
-  tile per block, culled and greedy-merged, clamped to the export box). `lod_selection.usda` (a sublayer of
-  `world.usda`) picks a variant per chunk from the distance between the chunk centre and `--lod-center`
-  (default: centre of `--region`): closer than d1 → full, d2 → lod1, d3 → lod2, beyond → lod3 (defaults
-  128,256,512 blocks). Change a chunk's level by editing that file or switching the variant in usdview.
-  Thin features (panes, fences, plants, single blocks) disappear at coarse levels by design.
+* **LODs (`--lod`, UsdLod since v0.1.9):** each chunk prim holds an LOD root `Lod` (UsdLod `LODRootAPI`)
+  whose children `full`, `lod1`, `lod2`, `lod3` are the LOD items (the chunk re-voxelised at 1×, 2×, 4×, 8×),
+  plus a `LodDistance` prim (`LODDistanceHeuristic`, domain `imaging`, centre = chunk centre, thresholds =
+  `--lod-distances`, default **256, 512, 1024** blocks). This is the OpenUSD 26.x standard for camera-based LOD.
+  * **Live switching in usdview:** Hydra does not evaluate UsdLod yet (OpenUSD 26.08: "Hydra support is
+    under development"). `tools/usdview_lod.sh <stage>/world.usda` starts usdview with the Dürer plugin:
+    menu **Dürer LOD > Live LOD (follow camera)** evaluates the heuristics for the viewport camera (with
+    hysteresis) and switches items in the session layer; files on disk are never touched.
+  * **Static selection** (`lod_selection.usda`, a sublayer of `world.usda`): `lod:default:index` + item
+    visibility from the distance to `--lod-center`, so Blender (imports visible prims only) and today's
+    usdview show one level per chunk without any plugin.
+  * **Fixed camera:** `tools/lod_select.py <stage>/world.usda <name> --eye=x,y,z --target=x,y,z` writes a
+    camera-specific selection + camera (`view_<name>.usda`) for `usdrecord` or Blender.
 * `--texture-scale 8` writes nearest-neighbour upscaled PNGs, so renderers that filter linearly
   stay crisp. Alternatively set Image Texture interpolation to *Closest* in Blender
   (`tools/blender_render.py` does that).

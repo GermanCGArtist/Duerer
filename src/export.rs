@@ -336,7 +336,8 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         let fmt = o.format;
         let greedy = o.greedy;
         let lm: Vec<Option<crate::lod::LodMats>> = if o.lod { baked.iter().map(crate::lod::lod_mats).collect() } else { Vec::new() };
-        let mats_all = &baker.mats;
+        let lod_keys: Vec<String> = if lm.is_empty() { Vec::new() } else { reg.snapshot().iter().take(baked.len()).map(|s| s.key()).collect() };
+        let lod_ctx = (!lm.is_empty()).then(|| crate::lod::LodCtx::new(&tile, &baked, &baker.mats, &lm, &lod_keys));
         let results: Vec<Result<Option<(i32, i32, usize, u64, f32, f32, [usize; 3], usize)>>> = to_mesh
             .par_iter()
             .zip(placed.par_iter())
@@ -350,7 +351,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                 let lods: Vec<BTreeMap<u32, crate::mesh::MeshBuf>> = if lm.is_empty() {
                     Vec::new()
                 } else {
-                    crate::lod::FACTORS.iter().map(|&f| crate::lod::mesh_chunk_lod(&tile, &baked, mats_all, &lm, c.cx, c.cz, f, clip, cave, closed, tints)).collect()
+                    crate::lod::FACTORS.iter().map(|&f| crate::lod::mesh_chunk_lod(&tile, &baked, lod_ctx.as_ref().unwrap(), c.cx, c.cz, f, clip, cave, closed, tints)).collect()
                 };
                 let mut lq = [0usize; 3];
                 for (i, l) in lods.iter().enumerate() {
@@ -372,7 +373,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                 for (i, l) in lods.iter().enumerate() {
                     variants.push((crate::lod::NAMES[i + 1], sort(l)));
                 }
-                let bytes = usd::write_chunk_layer(&path, c.cx, c.cz, &variants, fmt)?;
+                let bytes = usd::write_chunk_layer(&path, c.cx, c.cz, &variants, o.lod_distances, fmt)?;
                 Ok(Some((c.cx, c.cz, quads, bytes, lo, hi, lq, sel)))
             })
             .collect();
@@ -422,9 +423,17 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
     if o.lod {
         // Overs in a sublayer of the root are stronger than the referenced chunk layers' default.
         lod_selection.sort();
-        let mut s = String::from("#usda 1.0\n(\n    doc = \"Duerer LOD selection: chunks not listed use their default variant (full).\"\n)\n\nover \"World\"\n{\n    over \"Chunks\"\n    {\n");
+        let mut s = String::from("#usda 1.0\n(\n    doc = \"Duerer static LOD selection (by distance to the export LOD centre): chunks not listed show full detail. The UsdLod distance heuristics in the chunk layers allow live, camera-based selection.\"\n)\n\nover \"World\"\n{\n    over \"Chunks\"\n    {\n");
+        // Static choice for renderers without UsdLod support (Blender, today's usdview): default
+        // index + item visibility. UsdLod-aware renderers evaluate the distance heuristic instead.
         for (cx, cz, sel) in &lod_selection {
-            s.push_str(&format!("        over \"c_{}_{}\" (\n            variants = {{\n                string lod = \"{}\"\n            }}\n        )\n        {{\n        }}\n", usd::prim_coord(*cx), usd::prim_coord(*cz), crate::lod::NAMES[*sel]));
+            s.push_str(&format!(
+                "        over \"c_{}_{}\"\n        {{\n            over \"Lod\"\n            {{\n                int lod:default:index = {}\n\n                over \"full\"\n                {{\n                    token visibility = \"invisible\"\n                }}\n\n                over \"{}\"\n                {{\n                    token visibility = \"inherited\"\n                }}\n            }}\n        }}\n",
+                usd::prim_coord(*cx),
+                usd::prim_coord(*cz),
+                sel,
+                crate::lod::NAMES[*sel]
+            ));
         }
         s.push_str("    }\n}\n");
         std::fs::write(o.out.join("lod_selection.usda"), &s)?;

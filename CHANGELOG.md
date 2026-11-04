@@ -1,5 +1,16 @@
 # Dürer changelog
 
+## v0.1.9 (2026-11-04)
+
+* **LODs use the OpenUSD UsdLod schema** (LOD root + item children + `LODDistanceHeuristic` per chunk)
+  instead of variant sets. Non-default items are invisible, so LOD-unaware tools show one level.
+* **Live, camera-based LOD switching in usdview** via a plugin (`tools/usdview_lod.sh`, menu Dürer LOD),
+  because Hydra does not evaluate UsdLod yet. `tools/lod_select.py` does the same for a fixed camera.
+* Default LOD distances raised to 256 / 512 / 1024 blocks.
+* Faster LOD build (sky fast path, no allocations): full region 3.2 s → ~1.9 s with `--lod`.
+* Fix: LOD output was not deterministic in v0.1.8 (tie-break by state id); now byte-identical across runs.
+* `tools/usdview_lod.sh` also loads the Cycles Hydra delegate when the oneTBB USD + Cycles build exist.
+
 ## v0.1.8 (2026-11-04)
 
 * **LODs** (`--lod`): per-chunk USD variant set `lod` with full / 2× / 4× / 8× re-voxelised meshes (real

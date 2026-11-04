@@ -96,8 +96,9 @@ enum Cmd {
         /// Centre for the LOD distances, block x,z (default: centre of --region)
         #[arg(long, allow_hyphen_values = true)]
         lod_center: Option<String>,
-        /// Distances in blocks where lod1, lod2, lod3 start
-        #[arg(long, default_value = "128,256,512")]
+        /// Camera distances in blocks where lod1, lod2, lod3 start (UsdLod heuristic thresholds and
+        /// the static selection around --lod-center)
+        #[arg(long, default_value = "256,512,1024")]
         lod_distances: String,
         /// Do not treat the tile border as an opening when flood-filling caves (more aggressive culling)
         #[arg(long)]

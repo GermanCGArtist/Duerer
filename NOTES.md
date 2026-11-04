@@ -1,4 +1,4 @@
-# Dürer v0.1.8 – Notes
+# Dürer v0.1.9 – Notes
 
 (Earlier notes carried over; version additions at the end.)
 
@@ -425,3 +425,62 @@ the server's torch-lit city, glowing tower interiors through stained glass, lava
 * Point LOD (one point per surface column) for very distant chunks (TODO(lod-points)).
 * LOD transitions are hard edges between chunks of different levels (small cracks/steps at the border are
   possible where coarse cells fill differently).
+
+## v0.1.9 additions (2026-11-04): faster LOD build, UsdLod, live switching in usdview
+
+### Faster LOD build
+* Profile (1 thread): the inlined LOD classification was >55 % of samples, malloc/free ~7 %.
+* Fast path: a per-tile column heightmap; a coarse cell entirely above the highest block of its
+  footprint is air and sky-visible without reading blocks. No per-cell `Vec`; per-state lookup tables.
+* Full region with `--lod`: 3.22 → 2.11 s (14 threads, same session load), later 1.83 s; 1 thread 12.8 → 9.6 s.
+* **Bug found while checking: v0.1.8's LOD output was not deterministic** (16 of 4096 chunk files
+  differed between identical runs). Ties for the representative block were broken by state id, and ids
+  depend on the parallel load order. Ties now use the sorted block-state key. Repeated runs and 1 vs 14
+  threads are byte-identical.
+
+### UsdLod instead of variant sets
+* OpenUSD 26.08 ships `UsdLod` (LODRootAPI, LODDistanceHeuristic, LODScreenSizeHeuristic, LODOverrideAPI);
+  the release notes say "Support for LOD must be implemented in the renderer. Hydra support is under
+  development". So the schema is the right place for the data, but no stock viewer switches by itself yet.
+* Layout per chunk: `c_X_Z/Lod` (LODRootAPI, `lod:default:index`, `lod:heuristics` → `../LodDistance`), items
+  `full|lod1|lod2|lod3` (non-default items `visibility = invisible`, as the schema's legacy-compatibility
+  section recommends), `c_X_Z/LodDistance` (`LODDistanceHeuristic`, `lod:domain = imaging`, `center` = chunk
+  centre / middle of the full geometry, `thresholds` = `--lod-distances`). Text and direct-data writers are
+  unit-tested equal. pxr's own `DistanceHeuristicQuery.ComputeLOD` gives the expected levels.
+* Default distances raised to 256 / 512 / 1024 blocks (were 128 / 256 / 512).
+
+### usdview plugin (`tools/usdview_lod/`)
+* `duerer_lod.LodSwitcher`: collects LOD roots (0.7 s for 1024), evaluates the official distance query with
+  4-block hysteresis, writes `visibility` opinions into a given layer for roots whose level changed
+  (0.02–0.14 s per update for 1024 roots).
+* usdview plugin (`plugInfo.json` + `duererLod` package): menu Dürer LOD with Live LOD (250 ms timer,
+  only re-evaluates after the camera moved ≥ 1 block), Apply once, Clear. Loads in usdview 26.08
+  (startup test with `--quitAfterStartup`). Interactive behaviour not tested by me; needs a person at usdview.
+* `tools/lod_select.py`: same evaluation for a fixed camera → `view_<name>.usda` (+ camera prim) for
+  usdrecord/Blender. Hydra (Storm) renders from two cameras: `render_lod_cam_sheet.png` in the run folder.
+
+### Blender
+`import_visible_only` (default on) imports exactly the visible item per chunk: 1.55 M polygons for the
+static selection around spawn (672 full, 352 lod1 chunks).
+
+### Cycles for Hydra (usdview) – environment setup, outside this project (2026-11-04)
+Requested by the user; these changes are in the home folder, not in `duerrer/`:
+* `brew install git-lfs ninja`.
+* `~/cycles-src`: Cycles main (3eb35f8, 2026-10-26) + Blender's precompiled macOS arm64 libraries
+  (`make update`, 1.3 GB). Built with `cmake -DPXR_ROOT=... -DWITH_CYCLES_OSL=OFF` (per BUILDING.md: no OSL
+  or NanoVDB with a repository USD). Metal GPU device enabled by default.
+* **Conflict 1:** `~/USD` is built with TBB 2020.3; Cycles' libraries need oneTBB. Both are
+  `@rpath/libtbb.dylib`, so they cannot share a process → hdCycles failed to load in `~/USD`'s usdview.
+* `~/USD-onetbb`: OpenUSD 26.08 rebuilt from `~/USD-src` with `build_usd.py --onetbb --materialx` (same
+  options as `~/USD` otherwise, 70 min, 1.7 GB). `~/USD` is unchanged.
+* **Conflict 2:** build_usd.py fetches oneTBB 2021.12; Cycles' Embree needs a 2022 symbol. oneTBB is
+  backward binary compatible within libtbb.12 (the 2022.3 runtime exports all 2021 symbols, checked with `nm`),
+  so `~/USD-onetbb/lib/libtbb*.12/.2.12.dylib` were replaced with Cycles' 2022.3 runtime (install names set,
+  ad-hoc re-signed; originals in `~/USD-onetbb/lib/tbb-2021.12-backup/`). USD itself works on it (stage +
+  bbox check).
+* Cycles rebuilt against `~/USD-onetbb` → `~/cycles-src/install-onetbb/hydra`. usdview lists
+  `--renderer {Cycles,Storm,GL}`, loads hdCycles, starts with the Dürer LOD plugin; `usdrecord --renderer
+  Cycles` renders the LOD stage (`render_cycles_hydra_spawn.png`, 960 px, 2 min on CPU).
+* Known: hdCycles ignores `opacityThreshold` (cutouts become soft alpha); textures are linear-filtered;
+  the export has no lights, so Cycles uses default lighting (no sky).
+* `tools/usdview_lod.sh` uses `~/USD-onetbb` + Cycles automatically when present (override: `DUERER_USD`).
