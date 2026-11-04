@@ -1,4 +1,4 @@
-# Dürer v0.1.3 – Notes
+# Dürer v0.1.4 – Notes
 
 (Earlier notes carried over; version additions at the end.)
 
@@ -222,3 +222,59 @@ stairs, cross-sections of ore patches) as is.
 Full-overworld estimate: output/input ratio on r.-1.-1 is about 68 MB / 10.6 MB ≈ 6.4. With 9.1 GB of
 overworld region files that is about 58 GB, too close to the ~65 GB free, so it was not run. A sparse
 region would be a cheaper sample for a better estimate.
+
+## v0.1.4 additions (2026-11-04): transparency fix, biome tints, block entities
+
+### Glass was missing: new 26.x texture syntax
+Minecraft 26.x model JSON allows `"all": {"sprite": "block/glass", "force_translucent": true}` instead
+of a plain string. 110 vanilla models use it: every glass block and pane (all 16 colours) and all
+redstone dust models. v0.1.0–v0.1.3 only read strings, so these blocks silently had **no geometry**
+(they showed up in `states_without_geometry` next to the real block entities). Fixed in `model.rs`.
+Effect on r.-1.-1: +790 k glass faces before the cull fix below. The orange and white towers in the
+renders are clad in stained glass that was simply absent before.
+
+### Coincident-face culling (panes, bars, posts)
+Pane up/down faces have no cullface, and pane edges only cull against full blocks. A pane facade
+therefore kept a face pair at every block joint, visible through the glass as lines. New rule: a quad
+lying on the block boundary is dropped when the neighbour has a quad with exactly the same footprint
+on the touching side, **and** that neighbour quad is opaque or both blocks are the same type (the
+game's rule for panes/bars/glass). Leaves are excluded, like the game's fancy leaves. Stone next to
+leaves or glass keeps its face (that is a unit test).
+
+### Transparency in Blender 5.3
+Connected texture alpha → Principled **Alpha** (blended); glass (binary alpha) uses the threshold
+path → clean cutout. White stained glass (alpha 0.4 per face, two faces per pane) reads milky, like
+in game. `blender_render.py` now sets `transparent_max_bounces = 64` for deep glass/leaf stacks.
+
+### Biome tints
+* Chunk sections' `biomes` palette (4×4×4 cells, bits = ceil(log2 n), min 1) is read and kept in the
+  tile at 4× resolution.
+* Per biome: `data/<ns>/worldgen/biome/<id>.json` from the jar: temperature/downfall → colormap lookup
+  (grass, foliage, dry_foliage) unless `effects.*_color` overrides; `grass_color_modifier` swamp
+  (fixed #6A7039, TODO noise) and dark_forest; `water_color`. 26.x writes colours as "#rrggbb".
+* Per block: average over (2r+1)² columns at the block's y (game default r = 2), quantised to steps
+  of 8 per channel. Each (texture template, colour) is a material with the tint baked into its PNG.
+  Greedy merging still works inside a biome; borders become material borders.
+* r.-1.-1: 12 biomes → 156 tint materials (483 materials total).
+
+### Block entities
+Geometry comes from replicating the game's `ModelPart.Cube` UV unwrap (face → texture region and
+corner order), part offsets/rotations, and each renderer's pose stack. Close-up renders confirm:
+chests (lock, lid seam, double chests join), beds (pillow at head end, frame, legs), heads (upright
+face, facing correctly), signs, shulker boxes, banners. Text, patterns and skins (NBT) are TODO.
+
+### Determinism
+`materials.usda` listed materials in creation order, which depends on which chunk the parallel loader
+saw first. It is now sorted by name, so the whole output (chunks, regions, materials, textures) is
+byte-identical between 1 and 14 threads (only the recorded command line in world.usda differs).
+
+### Results (r.-1.-1, closed edges, greedy, USDC)
+
+| | v0.1.3 | v0.1.4 |
+|---|---|---|
+| faces | 1 810 555 | 2 107 003 (glass, entities, tint borders) |
+| chunk layers | 68 MB | 77 MB |
+| materials | 266 | 483 (156 tinted) |
+| export, 14 threads / 1 thread | 1.99 s / 7.4 s | 2.20 s / 9.0 s |
+| states without geometry | 21 (incl. all glass) | 0 |
+| Blender import | 12.4 s | 14.7 s |

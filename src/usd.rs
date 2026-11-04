@@ -199,6 +199,9 @@ pub fn write_materials(path: &Path, mats: &[Material], water_opacity: f32) -> Re
     let mut s = String::new();
     header(&mut s, "");
     s.push_str("def Xform \"World\"\n{\n    def Scope \"Materials\"\n    {\n");
+    // Sorted by name: creation order depends on which chunk a parallel loader saw first.
+    let mut mats: Vec<&Material> = mats.iter().collect();
+    mats.sort_by(|a, b| a.name.cmp(&b.name));
     for m in mats {
         let base = format!("/World/Materials/{}", m.name);
         let _ = write!(s, "        def Material \"{}\"\n        {{\n            token outputs:surface.connect = <{base}/PreviewSurface.outputs:surface>\n\n", m.name);

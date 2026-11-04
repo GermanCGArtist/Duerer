@@ -16,6 +16,8 @@ argv = sys.argv[sys.argv.index("--") + 1:]
 stage, out_dir = argv[0], argv[1]
 samples = int(argv[2]) if len(argv) > 2 else 32
 res_x = int(argv[3]) if len(argv) > 3 else 1280
+# Optional close-up: cam=x,y,z target=x,y,z [lens=mm] [name=file] in Minecraft coordinates.
+opts = dict(a.split("=", 1) for a in argv[4:] if "=" in a)
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 _t = time.time()
@@ -55,6 +57,7 @@ scene = bpy.context.scene
 scene.render.engine = "CYCLES"
 scene.cycles.samples = samples
 scene.cycles.use_denoising = True
+scene.cycles.transparent_max_bounces = 64  # deep glass/leaf stacks
 try:
     prefs = bpy.context.preferences.addons["cycles"].preferences
     prefs.compute_device_type = "METAL"
@@ -93,6 +96,22 @@ def look_at(obj, target):
     d = target - obj.location
     obj.rotation_euler = d.to_track_quat("-Z", "Y").to_euler()
 
+
+def mc(v):
+    x, y, z = (float(c) for c in v.split(","))
+    return Vector((x, -z, y))  # Minecraft (Y-up) -> Blender (Z-up) as the USD importer maps it
+
+
+if "cam" in opts:
+    cam_data.lens = float(opts.get("lens", 35))
+    cam.location = mc(opts["cam"])
+    look_at(cam, mc(opts["target"]))
+    scene.render.filepath = f"{out_dir}/{opts.get('name', 'render_closeup')}.png"
+    bpy.ops.render.render(write_still=True)
+    with open(f"{out_dir}/blender_report_{opts.get('name', 'closeup')}.json", "w") as f:
+        json.dump(report, f, indent=2)
+    print("BLENDER_REPORT", json.dumps(report))
+    sys.exit(0)
 
 horiz = max(size.x, size.y)
 # Oblique view from the south-east (Minecraft +X +Z = Blender +X -Y), 35 degrees down.

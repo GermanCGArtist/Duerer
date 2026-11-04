@@ -167,8 +167,12 @@ pub struct ChunkColumn {
     pub sections: Vec<(i32, SectionBlocks)>,
     pub status: String,
     pub data_version: i32,
-    /// Count of block entities (not exported in v0.1).
+    /// Count of block entities.
     pub block_entities: usize,
+    /// Block entity NBT compounds (id, x, y, z, …) for the entity renderer.
+    pub block_entity_tags: Vec<Tag>,
+    /// (section Y, 4x4x4 biome ids, index = y*16 + z*4 + x)
+    pub biomes: Vec<(i32, [u16; 64])>,
 }
 
 impl ChunkColumn {
@@ -209,12 +213,29 @@ pub fn parse_chunk(root: &Tag, reg: &Registry) -> Result<ChunkColumn> {
     let cz = root.get("zPos").and_then(Tag::as_i32).ok_or_else(|| anyhow!("missing zPos"))?;
     let status = root.get("Status").and_then(Tag::as_str).unwrap_or("").to_string();
     let data_version = root.get("DataVersion").and_then(Tag::as_i32).unwrap_or(0);
-    let block_entities = root.get("block_entities").and_then(Tag::as_list).map(|l| l.len()).unwrap_or(0);
+    let block_entity_tags: Vec<Tag> = root.get("block_entities").and_then(Tag::as_list).map(|l| l.to_vec()).unwrap_or_default();
+    let block_entities = block_entity_tags.len();
     let mut sections = Vec::new();
+    let mut biomes = Vec::new();
+    let mut bidx = vec![0u16; 64];
     let mut idx = vec![0u16; 4096];
     if let Some(secs) = root.get("sections").and_then(Tag::as_list) {
         for s in secs {
             let Some(y) = s.get("Y").and_then(Tag::as_i32) else { continue };
+            if let Some(bpal) = s.get("biomes").and_then(|b| b.get("palette")).and_then(Tag::as_list) {
+                let ids: Vec<u16> = bpal.iter().map(|n| reg.intern_biome(n.as_str().unwrap_or(""))).collect();
+                if !ids.is_empty() {
+                    let mut cells = [ids[0]; 64];
+                    if let (Some(data), true) = (s.get("biomes").and_then(|b| b.get("data")).and_then(Tag::as_long_array), ids.len() > 1) {
+                        let bits = bits_for_palette(ids.len(), 1);
+                        unpack_indices(data, bits, 64, &mut bidx).with_context(|| format!("chunk {cx},{cz} biomes {y}"))?;
+                        for (c, &i) in cells.iter_mut().zip(bidx.iter()) {
+                            *c = *ids.get(i as usize).unwrap_or(&0);
+                        }
+                    }
+                    biomes.push((y, cells));
+                }
+            }
             let Some(bs) = s.get("block_states") else { continue };
             let Some(pal) = bs.get("palette").and_then(Tag::as_list) else { continue };
             if pal.is_empty() {
@@ -241,7 +262,7 @@ pub fn parse_chunk(root: &Tag, reg: &Registry) -> Result<ChunkColumn> {
         }
     }
     sections.sort_by_key(|(y, _)| *y);
-    Ok(ChunkColumn { cx, cz, sections, status, data_version, block_entities })
+    Ok(ChunkColumn { cx, cz, sections, status, data_version, block_entities, block_entity_tags, biomes })
 }
 
 pub fn load_chunk(region: &RegionFile, lx: usize, lz: usize, reg: &Registry) -> Result<Option<ChunkColumn>> {
@@ -397,6 +418,11 @@ mod tests {
         }
         // Build limit is air.
         assert_eq!(c.get(0, 319, 0), AIR);
+        // Spawn chunk biomes: plains / river (palette seen in the raw NBT)
+        assert_eq!(c.biomes.len(), 24);
+        let names = reg.biome_names();
+        let used: std::collections::BTreeSet<&str> = c.biomes.iter().flat_map(|(_, b)| b.iter()).map(|&i| names[i as usize].as_str()).collect();
+        assert!(used.contains("minecraft:plains"), "{used:?}");
         // Something non-air near the surface in every column.
         for z in 0..16 {
             for x in 0..16 {

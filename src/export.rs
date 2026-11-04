@@ -6,7 +6,7 @@
 
 use crate::anvil::{self, ChunkColumn, RegionFile};
 use crate::assets::Assets;
-use crate::mesh::{mesh_chunk, Clip, Tile};
+use crate::mesh::{collect_tints, mesh_chunk, Clip, Tile, TintCtx};
 use crate::model::{Baked, Baker};
 use crate::registry::Registry;
 use crate::textures::Materials;
@@ -34,6 +34,9 @@ pub struct Options {
     pub water_opacity: f32,
     pub format: usd::LayerFormat,
     pub greedy: bool,
+    pub biome_tint: bool,
+    pub biome_blend: i32,
+    pub tint_step: u8,
     pub texture_scale: u32,
     pub command_line: String,
 }
@@ -57,6 +60,7 @@ struct Timers {
     tile: f64,
     flood: f64,
     mesh_write: f64,
+    tint: f64,
 }
 
 pub fn run(o: &Options) -> Result<serde_json::Value> {
@@ -134,6 +138,10 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
     let reg = Registry::new();
     let mut baker = Baker::new(&assets, Materials::new(o.out.clone(), o.texture_scale));
     let mut baked: Vec<Baked> = Vec::new();
+    let color_maps = crate::biome::ColorMaps::load(&assets);
+    let mut biome_colors: Vec<[[u8; 3]; 4]> = Vec::new();
+    let mut tint_map: HashMap<(u32, [u8; 3]), u32> = HashMap::new();
+    let tinting = o.biome_tint && !assets.is_empty();
     let mut tm = Timers::default();
     let mut region_layers = Vec::new();
     let (mut n_loaded, mut n_exported, mut n_empty, mut n_partial) = (0usize, 0usize, 0usize, 0usize);
@@ -222,10 +230,36 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         tm.flood += t.elapsed().as_secs_f64();
 
         // ---- mesh + write ----
-        let t = Instant::now();
         let wanted: BTreeSet<(i32, i32)> = chunks.iter().copied().collect();
         let to_mesh: Vec<&ChunkColumn> = loaded.iter().filter(|c| wanted.contains(&(c.cx, c.cz))).collect();
         block_entities += to_mesh.iter().map(|c| c.block_entities).sum::<usize>();
+
+        // ---- biome tints: colours for new biomes, then materials for every needed colour ----
+        let t = Instant::now();
+        if tinting {
+            for name in &reg.biome_names()[biome_colors.len()..] {
+                biome_colors.push(crate::biome::biome_colors(&assets, &color_maps, name));
+            }
+            let needed = to_mesh
+                .par_iter()
+                .map(|c| collect_tints(&tile, &baked, c.cx, c.cz, o.region, &biome_colors, o.biome_blend, o.tint_step))
+                .reduce(std::collections::HashSet::new, |mut a, b| {
+                    a.extend(b);
+                    a
+                });
+            let mut needed: Vec<_> = needed.into_iter().filter(|k| !tint_map.contains_key(k)).collect();
+            needed.sort();
+            for (tpl, col) in needed {
+                let (spec, force) = baker.templates[tpl as usize].clone();
+                let layers: Vec<crate::textures::Layer> = spec.into_iter().map(|(tex, b)| crate::textures::Layer { tex, tint: b.then_some(col) }).collect();
+                let id = baker.mats.get(&assets, &layers, force)?;
+                tint_map.insert((tpl, col), id);
+            }
+        }
+        tm.tint += t.elapsed().as_secs_f64();
+        let tint_ctx = TintCtx { colors: &biome_colors, map: &tint_map, radius: o.biome_blend, step: o.tint_step };
+        let tints = tinting.then_some(&tint_ctx);
+        let t = Instant::now();
         let mats_list = &baker.mats.list;
         let out_dir = &o.out;
         let clip = o.region;
@@ -236,7 +270,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         let results: Vec<Result<Option<(i32, i32, usize, u64, f32, f32)>>> = to_mesh
             .par_iter()
             .map(|c| {
-                let meshes = mesh_chunk(&tile, &baked, c.cx, c.cz, clip, cave, closed, greedy);
+                let meshes = mesh_chunk(&tile, &baked, c.cx, c.cz, clip, cave, closed, greedy, tints);
                 let list: Vec<_> = meshes.iter().filter(|(_, m)| m.quads > 0).map(|(id, m)| (&mats_list[*id as usize], m)).collect();
                 if list.is_empty() {
                     return Ok(None);
@@ -337,9 +371,14 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         "water_opacity": o.water_opacity,
         "chunk_format": o.format.ext(),
         "greedy": o.greedy,
+        "biome_tint": tinting,
+        "biome_blend": o.biome_blend,
+        "tint_step": o.tint_step,
+        "biomes_seen": reg.biome_names().len().saturating_sub(1),
+        "tint_materials": tint_map.len(),
         "seconds": {
             "total": elapsed,
-            "load": tm.load, "bake": tm.bake, "tile": tm.tile, "flood": tm.flood, "mesh_write": tm.mesh_write
+            "load": tm.load, "bake": tm.bake, "tint": tm.tint, "tile": tm.tile, "flood": tm.flood, "mesh_write": tm.mesh_write
         },
         "chunks_per_second": if elapsed > 0.0 { n_exported as f64 / elapsed } else { 0.0 },
         "peak_rss_mb": peak_rss_bytes() as f64 / (1u64 << 20) as f64,

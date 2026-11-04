@@ -2,6 +2,8 @@
 
 mod anvil;
 mod assets;
+mod biome;
+mod entity;
 mod export;
 mod greedy;
 mod mesh;
@@ -66,6 +68,15 @@ enum Cmd {
         /// Disable greedy meshing (one quad per block face, v0.1.2 behaviour)
         #[arg(long)]
         no_greedy: bool,
+        /// Disable biome tints (grass, leaves, water use fixed plains colours)
+        #[arg(long)]
+        no_biome_tint: bool,
+        /// Biome blend radius in blocks (game default 2 = 5x5; 0 = hard biome borders)
+        #[arg(long, default_value_t = 2)]
+        biome_blend: i32,
+        /// Tint colour quantisation step per channel (bigger = fewer materials)
+        #[arg(long, default_value_t = 8)]
+        tint_step: u8,
         /// Do not treat the tile border as an opening when flood-filling caves (more aggressive culling)
         #[arg(long)]
         no_wall_seeds: bool,
@@ -104,7 +115,7 @@ fn main() -> Result<()> {
                 println!("client jar:   {}", world::find_client_jar(&v).map(|p| p.display().to_string()).unwrap_or("not found".into()));
             }
         }
-        Cmd::Export { world, out, resourcepacks, region, dimension, threads, client_jar, no_textures, no_cave_cull, open_edges, water_opacity, format, no_greedy, no_wall_seeds, texture_scale } => {
+        Cmd::Export { world, out, resourcepacks, region, dimension, threads, client_jar, no_textures, no_cave_cull, open_edges, water_opacity, format, no_greedy, no_biome_tint, biome_blend, tint_step, no_wall_seeds, texture_scale } => {
             if let Some(n) = threads {
                 rayon::ThreadPoolBuilder::new().num_threads(n).build_global()?;
             }
@@ -121,6 +132,9 @@ fn main() -> Result<()> {
                 closed_edges: !open_edges,
                 water_opacity: water_opacity.clamp(0.0, 1.0),
                 greedy: !no_greedy,
+                biome_tint: !no_biome_tint,
+                biome_blend: biome_blend.clamp(0, 7),
+                tint_step: tint_step.max(1),
                 format: if format == "usda" { usd::LayerFormat::Usda } else { usd::LayerFormat::Usdc },
                 texture_scale,
                 command_line: std::env::args().collect::<Vec<_>>().join(" "),

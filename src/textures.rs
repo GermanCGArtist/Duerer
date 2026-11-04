@@ -223,19 +223,3 @@ impl Materials {
         self.list[id as usize].kind
     }
 }
-
-/// Fixed tint colours (roughly plains biome). See TODO(biome-tint).
-pub fn tint_for_block(short_name: &str) -> [u8; 3] {
-    const GRASS: [u8; 3] = [0x91, 0xBD, 0x59];
-    const FOLIAGE: [u8; 3] = [0x77, 0xAB, 0x2F];
-    match short_name {
-        n if n.contains("birch_leaves") => [0x80, 0xA7, 0x55],
-        n if n.contains("spruce_leaves") => [0x61, 0x99, 0x61],
-        n if n.contains("leaves") || n.contains("vine") && !n.contains("cave") && !n.contains("weeping") && !n.contains("twisting") => FOLIAGE,
-        "lily_pad" => [0x20, 0x80, 0x30],
-        "redstone_wire" => [0x9A, 0x10, 0x10],
-        n if n.contains("stem") => [0xC6, 0xB8, 0x2C],
-        n if n.contains("water") || n == "bubble_column" => [0x3F, 0x76, 0xE4],
-        _ => GRASS,
-    }
-}

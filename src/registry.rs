@@ -38,13 +38,15 @@ struct Inner {
 
 pub struct Registry {
     inner: Mutex<Inner>,
+    /// Biome ids; 0 = unknown ("").
+    biomes: Mutex<(HashMap<String, u16>, Vec<String>)>,
 }
 
 pub const AIR: u16 = 0;
 
 impl Registry {
     pub fn new() -> Self {
-        let r = Registry { inner: Mutex::new(Inner::default()) };
+        let r = Registry { inner: Mutex::new(Inner::default()), biomes: Mutex::new((HashMap::from([(String::new(), 0)]), vec![String::new()])) };
         let id = r.intern(BlockState { name: "minecraft:air".into(), props: vec![] });
         debug_assert_eq!(id, AIR);
         r
@@ -74,6 +76,21 @@ impl Registry {
 
     pub fn get(&self, id: u16) -> Arc<BlockState> {
         self.inner.lock().unwrap().list[id as usize].clone()
+    }
+
+    pub fn intern_biome(&self, name: &str) -> u16 {
+        let mut g = self.biomes.lock().unwrap();
+        if let Some(&id) = g.0.get(name) {
+            return id;
+        }
+        let id = g.1.len() as u16;
+        g.1.push(name.to_string());
+        g.0.insert(name.to_string(), id);
+        id
+    }
+
+    pub fn biome_names(&self) -> Vec<String> {
+        self.biomes.lock().unwrap().1.clone()
     }
 
     pub fn snapshot(&self) -> Vec<Arc<BlockState>> {

@@ -14,7 +14,8 @@
 
 use crate::assets::{split_id, Assets};
 use crate::registry::BlockState;
-use crate::textures::{tint_for_block, Layer, MatKind, Materials};
+use crate::biome::{default_color, tint_of, Tint, TintKind};
+use crate::textures::{Layer, MatKind, Materials};
 use anyhow::Result;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -86,6 +87,10 @@ pub struct Quad {
     pub cull: Option<Dir>,
     /// Greedy-merge key (axis-aligned full-cell face with unit UV tile), see greedy.rs.
     pub merge: Option<crate::greedy::MergeInfo>,
+    /// Quad lies on the cube side `Dir` with this footprint (other two axes, 1/256 units).
+    pub boundary: Option<(Dir, [u16; 4])>,
+    /// Biome-tinted face: (template id, kind). `mat` is then the plains-coloured fallback.
+    pub tint: Option<(u32, TintKind)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -112,6 +117,16 @@ pub struct Baked {
     pub name_id: u32,
     /// Non-air state that produced no geometry (block entities etc.).
     pub no_geometry: bool,
+    /// Footprints of all quads lying on each cube side (see `Quad::boundary`) and whether that
+    /// quad is opaque.
+    pub side_faces: [Vec<([u16; 4], bool)>; 6],
+    /// Coincident faces between two blocks of this type cancel (panes, bars, posts, glass…).
+    /// False for leaves: like the game's fancy leaves, they keep their inner faces.
+    pub join_same: bool,
+    /// Distinct biome-tint templates used by this state (quads and fluid).
+    pub tint_tpls: Vec<(u32, TintKind)>,
+    /// Template for the fluid surface (water is biome-tinted).
+    pub fluid_tint: Option<(u32, TintKind)>,
 }
 
 #[derive(Clone)]
@@ -133,6 +148,9 @@ pub struct Baker<'a> {
     blockstates: HashMap<String, Option<Rc<Value>>>,
     models: HashMap<String, Option<Rc<ResolvedModel>>>,
     names: HashMap<String, u32>,
+    /// Biome-tint templates: texture layers (tex, biome-tinted?) and forced material kind.
+    pub templates: Vec<(Vec<(String, bool)>, Option<MatKind>)>,
+    tpl_index: HashMap<(Vec<(String, bool)>, Option<MatKind>), u32>,
 }
 
 const INVISIBLE: &[&str] = &["air", "cave_air", "void_air", "light", "barrier", "structure_void", "moving_piston"];
@@ -264,7 +282,7 @@ fn applied_from(v: &Value) -> Option<Applied> {
 impl<'a> Baker<'a> {
     pub fn new(assets: &'a Assets, mats: Materials) -> Self {
         let flat = assets.is_empty();
-        Baker { assets, mats, flat, blockstates: HashMap::new(), models: HashMap::new(), names: HashMap::new() }
+        Baker { assets, mats, flat, blockstates: HashMap::new(), models: HashMap::new(), names: HashMap::new(), templates: Vec::new(), tpl_index: HashMap::new() }
     }
 
     fn name_id(&mut self, n: &str) -> u32 {
@@ -299,7 +317,11 @@ impl<'a> Baker<'a> {
             let Some(j) = self.assets.read_json(&format!("assets/{ns}/models/{p}.json")) else { break };
             if let Some(t) = j.get("textures").and_then(Value::as_object) {
                 for (k, v) in t {
-                    if let Some(s) = v.as_str() {
+                    // Classic form: "all": "block/stone". 26.x also allows
+                    // "all": {"sprite": "block/glass", "force_translucent": true}
+                    // (glass, stained glass, panes, redstone dust).
+                    let sprite = v.as_str().or_else(|| v.get("sprite").and_then(Value::as_str));
+                    if let Some(s) = sprite {
                         textures.entry(k.clone()).or_insert_with(|| s.to_string());
                     }
                 }
@@ -367,7 +389,7 @@ impl<'a> Baker<'a> {
         let name_id = self.name_id(&s.name);
         let fluid = Self::fluid_of(s);
         let fluid_mat = match (fluid, self.flat) {
-            (Fluid::Water, false) => self.mats.get(self.assets, &[Layer { tex: "minecraft:block/water_still".into(), tint: Some(tint_for_block("water")) }], Some(MatKind::Water))?,
+            (Fluid::Water, false) => self.mats.get(self.assets, &[Layer { tex: "minecraft:block/water_still".into(), tint: Some(default_color(TintKind::Water)) }], Some(MatKind::Water))?,
             (Fluid::Lava, false) => self.mats.get(self.assets, &[Layer { tex: "minecraft:block/lava_still".into(), tint: None }], Some(MatKind::Lava))?,
             (Fluid::Water, true) => self.mats.flat("water", [0.25, 0.46, 0.89], MatKind::Water),
             (Fluid::Lava, true) => self.mats.flat("lava", [0.85, 0.4, 0.1], MatKind::Lava),
@@ -385,7 +407,23 @@ impl<'a> Baker<'a> {
             }
         } else {
             for a in self.applied_models(s) {
-                self.bake_model(&a, &short, &mut quads)?;
+                self.bake_model(&a, s, &mut quads)?;
+            }
+            if quads.is_empty() && fluid == Fluid::None {
+                // Block entities (chests, signs, beds, ...) have no JSON elements.
+                if let Some(parts) = crate::entity::geometry(s) {
+                    for p in &parts {
+                        let mat = self.mats.get(self.assets, &p.layers, None)?;
+                        for (pos, uv) in crate::entity::part_quads(p) {
+                            let e1 = sub(pos[1], pos[0]);
+                            let e2 = sub(pos[3], pos[0]);
+                            let n = cross(e1, e2);
+                            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                            let normal = [n[0] / l, n[1] / l, n[2] / l];
+                            quads.push(Some(Quad { pos, uv, normal, mat, cull: None, merge: None, boundary: None, tint: None }));
+                        }
+                    }
+                }
             }
         }
         let quads: Vec<Quad> = quads.into_iter().flatten().collect();
@@ -433,10 +471,25 @@ impl<'a> Baker<'a> {
         let self_cull = !opaque
             && (short.contains("glass") && !short.contains("pane") || short.ends_with("ice") || short == "slime_block" || short == "honey_block");
         let no_geometry = quads.is_empty() && fluid == Fluid::None && !INVISIBLE.contains(&short.as_str());
-        Ok(Baked { quads, full_opaque, full_geom, opaque, fluid, fluid_mat, self_cull, name_id, no_geometry })
+        let fluid_tint = (fluid == Fluid::Water && !self.flat).then(|| (self.template(vec![("minecraft:block/water_still".into(), true)], Some(MatKind::Water)), TintKind::Water));
+        let mut tint_tpls: Vec<(u32, TintKind)> = quads.iter().filter_map(|q| q.tint).chain(fluid_tint).collect();
+        tint_tpls.sort();
+        tint_tpls.dedup();
+        let mut side_faces: [Vec<([u16; 4], bool)>; 6] = Default::default();
+        for q in &quads {
+            if let Some((d, fp)) = q.boundary {
+                side_faces[d as usize].push((fp, self.mats.kind(q.mat) == MatKind::Opaque));
+            }
+        }
+        for v in &mut side_faces {
+            v.sort();
+            v.dedup();
+        }
+        Ok(Baked { quads, full_opaque, full_geom, opaque, fluid, fluid_mat, self_cull, name_id, no_geometry, side_faces, join_same: !short.contains("leaves"), tint_tpls, fluid_tint })
     }
 
-    fn bake_model(&mut self, a: &Applied, short: &str, out: &mut Vec<Option<Quad>>) -> Result<()> {
+    fn bake_model(&mut self, a: &Applied, state: &BlockState, out: &mut Vec<Option<Quad>>) -> Result<()> {
+        let block_tint = tint_of(state);
         let Some(m) = self.model(&a.model) else { return Ok(()) };
         // Group coplanar duplicate faces (same element box + rotation + side) so overlays
         // like grass_block_side_overlay are composited instead of z-fighting.
@@ -449,6 +502,9 @@ impl<'a> Baker<'a> {
             cull: Option<Dir>,
             erot: Option<Value>,
             layers: Vec<Layer>,
+            /// per layer: tinted by biome?
+            biome: Vec<bool>,
+            kind: Option<TintKind>,
         }
         let mut pend: Vec<Pending> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
@@ -466,22 +522,45 @@ impl<'a> Baker<'a> {
                     .unwrap_or_else(|| default_uv(dir, from, to));
                 let rot = fv.get("rotation").and_then(Value::as_i64).unwrap_or(0) as i32;
                 let cull = fv.get("cullface").and_then(Value::as_str).and_then(Dir::parse);
-                let tint = fv.get("tintindex").and_then(Value::as_i64).map(|_| tint_for_block(short));
+                let tinted = fv.get("tintindex").and_then(Value::as_i64).is_some();
+                let (tint, kind) = match (tinted, block_tint) {
+                    (false, _) => (None, None),
+                    (true, Tint::Fixed(c)) => (Some(c), None),
+                    (true, Tint::Biome(k)) => (Some(default_color(k)), Some(k)),
+                };
                 let layer = Layer { tex, tint };
                 let key = format!("{:?}{:?}{:?}{:?}", dir, from, to, erot);
                 if let Some(&i) = index.get(&key) {
                     pend[i].layers.push(layer);
+                    pend[i].biome.push(kind.is_some());
+                    pend[i].kind = pend[i].kind.or(kind);
                 } else {
                     index.insert(key, pend.len());
-                    pend.push(Pending { dir, from, to, uv, rot, cull, erot: erot.clone(), layers: vec![layer] });
+                    pend.push(Pending { dir, from, to, uv, rot, cull, erot: erot.clone(), layers: vec![layer], biome: vec![kind.is_some()], kind });
                 }
             }
         }
         for p in pend {
             let mat = self.mats.get(self.assets, &p.layers, None)?;
-            out.push(self.make_quad(p.dir, p.from, p.to, p.uv, p.rot, mat, p.cull, p.erot.as_ref(), a.x, a.y)?);
+            let mut q = self.make_quad(p.dir, p.from, p.to, p.uv, p.rot, mat, p.cull, p.erot.as_ref(), a.x, a.y)?;
+            if let (Some(q), Some(k)) = (q.as_mut(), p.kind) {
+                let spec: Vec<(String, bool)> = p.layers.iter().zip(&p.biome).map(|(l, &b)| (l.tex.clone(), b)).collect();
+                q.tint = Some((self.template(spec, None), k));
+            }
+            out.push(q);
         }
         Ok(())
+    }
+
+    fn template(&mut self, spec: Vec<(String, bool)>, force: Option<MatKind>) -> u32 {
+        let key = (spec, force);
+        if let Some(&i) = self.tpl_index.get(&key) {
+            return i;
+        }
+        let i = self.templates.len() as u32;
+        self.templates.push(key.clone());
+        self.tpl_index.insert(key, i);
+        i
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -509,8 +588,34 @@ impl<'a> Baker<'a> {
         let normal = [n[0] / len, n[1] / len, n[2] / len];
         let cull = cull.map(|c| rotate_dir(c, vx, vy));
         let merge = crate::greedy::merge_info(&pos, &st, normal);
-        Ok(Some(Quad { pos, uv: st, normal, mat, cull, merge }))
+        let boundary = boundary_of(&pos, normal);
+        Ok(Some(Quad { pos, uv: st, normal, mat, cull, merge, boundary, tint: None }))
     }
+}
+
+/// If the quad lies on the cube side its normal points to, return that side and the
+/// quad's footprint in the other two axes (quantised to 1/256 block).
+pub fn boundary_of(pos: &[[f32; 3]; 4], normal: [f32; 3]) -> Option<(Dir, [u16; 4])> {
+    let d = Dir::from_vec([normal[0].round(), normal[1].round(), normal[2].round()])?;
+    if normal.iter().map(|v| v.abs()).fold(0.0, f32::max) < 0.999 {
+        return None;
+    }
+    let k = match d {
+        Dir::West | Dir::East => 0,
+        Dir::Down | Dir::Up => 1,
+        _ => 2,
+    };
+    let plane = if matches!(d, Dir::Up | Dir::South | Dir::East) { 1.0 } else { 0.0 };
+    if pos.iter().any(|p| (p[k] - plane).abs() > 1e-5) {
+        return None;
+    }
+    let (i, j) = crate::greedy::others(k);
+    let q = |v: f32| (v * 256.0).round().clamp(0.0, 65535.0) as u16;
+    let lo_i = pos.iter().map(|p| p[i]).fold(f32::MAX, f32::min);
+    let hi_i = pos.iter().map(|p| p[i]).fold(f32::MIN, f32::max);
+    let lo_j = pos.iter().map(|p| p[j]).fold(f32::MAX, f32::min);
+    let hi_j = pos.iter().map(|p| p[j]).fold(f32::MIN, f32::max);
+    Some((d, [q(lo_i), q(hi_i), q(lo_j), q(hi_j)]))
 }
 
 /// Deterministic flat colour per block name for the no-assets fallback.
@@ -626,8 +731,21 @@ mod tests {
         assert_eq!(water.fluid, Fluid::Water);
         assert!(water.quads.is_empty() && !water.no_geometry);
 
+        // 26.x object-form textures ({"sprite": ..., "force_translucent": true})
+        let glass = b.bake(&st("glass", &[])).unwrap();
+        assert_eq!(glass.quads.len(), 6, "glass must have geometry");
+        assert_eq!(b.mats.kind(glass.quads[0].mat), MatKind::Cutout);
+        assert!(glass.self_cull && !glass.opaque);
+        let sg = b.bake(&st("light_blue_stained_glass", &[])).unwrap();
+        assert_eq!(b.mats.kind(sg.quads[0].mat), MatKind::Translucent);
+        let pane = b.bake(&st("glass_pane", &[("east", "true"), ("north", "false"), ("south", "false"), ("west", "true"), ("waterlogged", "false")])).unwrap();
+        assert!(!pane.quads.is_empty(), "glass pane must have geometry");
+        let dust = b.bake(&st("redstone_wire", &[("east", "side"), ("north", "none"), ("power", "0"), ("south", "none"), ("west", "side")])).unwrap();
+        assert!(!dust.quads.is_empty(), "redstone wire must have geometry");
+
         let chest = b.bake(&st("chest", &[("facing", "north"), ("type", "single"), ("waterlogged", "false")])).unwrap();
-        assert!(chest.no_geometry);
+        assert!(!chest.no_geometry && chest.quads.len() == 18, "chest = 3 boxes: {}", chest.quads.len());
+        assert!(b.mats.list[chest.quads[0].mat as usize].name.contains("entity_chest_normal"));
 
         // Stairs facing east: the full back face is east (+X).
         let stairs = b.bake(&st("oak_stairs", &[("facing", "east"), ("half", "bottom"), ("shape", "straight"), ("waterlogged", "false")])).unwrap();

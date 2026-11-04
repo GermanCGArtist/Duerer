@@ -1,5 +1,19 @@
 # Dürer changelog
 
+## v0.1.4 (2026-11-04)
+
+* **Fix: glass, stained glass, panes and redstone dust had no geometry.** 26.x model JSON uses
+  `{"sprite": …, "force_translucent": true}` texture entries; they are read now.
+* Coincident-face culling: touching faces with identical footprints cancel when the neighbour's face is
+  opaque or both blocks are the same type (no more joint lines inside pane facades).
+* **Biome tints** for grass, foliage, dry foliage and water from the chunk biome data, the jar's biome
+  JSON and colormaps, with 5×5 blending (`--biome-blend`, `--tint-step`, `--no-biome-tint`). Fixed tints
+  for spruce/birch leaves, lily pad, redstone dust (power), stems (age).
+* **Block entities**: chests (all kinds, double), signs, beds, shulker boxes, heads, banners, built from
+  the game's entity models and textures. Text, patterns and skins are TODO.
+* `materials.usda` is sorted, so the full output is identical regardless of thread count.
+* `blender_render.py`: close-up camera option, more transparent bounces. 36 tests.
+
 ## v0.1.3 (2026-11-04)
 
 * **Greedy meshing** (new default, `--no-greedy` to disable): coplanar full block faces with the
