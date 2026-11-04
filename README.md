@@ -1,4 +1,4 @@
-# Dürer v0.1.6
+# Dürer v0.1.7
 
 Fast, multithreaded CLI that exports Minecraft Java worlds (1.18+, tested with 26.1.2 /
 DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) for Blender (Cycles).
@@ -8,10 +8,10 @@ DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) f
 Requires Rust ≥ 1.96 (openusd's MSRV; tested with cargo 1.99.1).
 
 ```bash
-cd Versions/v0.1.6
+cd Versions/v0.1.7
 cargo build --release
 cp target/release/duerer bin/
-cargo test --release          # 43 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
+cargo test --release          # 44 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
 ```
 
 `bin/duerer` is the built binary of this version (macOS arm64). You can delete `target/` to
@@ -43,7 +43,8 @@ duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x
   doesn't reach the seabed without caustics). usdview/Storm and Karma treat opacity as alpha.
 * `--format usdc` (default since v0.1.2): chunk layers are binary crate files, about 2.8× smaller
   than USDA and 4.6× faster to open with pxr. Written with the pure-Rust `openusd` crate (0.8),
-  crate version 0.12.0, which reads fine in usd-core 26.08 and Blender 5.3. `--format usda`
+  crate version 0.12.0, which reads fine in usd-core 26.08 and Blender 5.3. Since v0.1.7 the chunk
+  layers are authored directly as SdfData (no USDA text in between) and encoded in memory. `--format usda`
   writes text chunk layers (handy for diffing and debugging). Root, region and material layers
   stay USDA in both modes, since they are tiny and nice to read.
 * **Greedy meshing (default since v0.1.3):** adjacent coplanar full block faces with the same

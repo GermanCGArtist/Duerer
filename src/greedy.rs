@@ -15,6 +15,7 @@
 //! and path tracers' watertight intersection shows no cracks.
 
 use crate::mesh::MeshBuf;
+use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
 
 const QF: f32 = 4096.0;
@@ -93,7 +94,7 @@ pub fn merge_info(pos: &[[f32; 3]; 4], uv: &[[f32; 2]; 4], normal: [f32; 3]) -> 
 /// Collects mergeable faces of one chunk and emits merged rectangles.
 #[derive(Default)]
 pub struct Greedy {
-    buckets: BTreeMap<(u32, MergeInfo, i32), Vec<(i32, i32)>>,
+    buckets: FxHashMap<(u32, MergeInfo, i32), Vec<(i32, i32)>>,
     pub faces_in: usize,
 }
 
@@ -109,7 +110,10 @@ impl Greedy {
     /// Emit merged quads into `out`. Returns the number of quads emitted.
     pub fn flush(self, out: &mut BTreeMap<u32, MeshBuf>) -> usize {
         let mut emitted = 0;
-        for ((mat, mi, ck), cells) in self.buckets {
+        // Fast hash map while collecting; sorted here so the output stays deterministic.
+        let mut buckets: Vec<_> = self.buckets.into_iter().collect();
+        buckets.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for ((mat, mi, ck), cells) in buckets {
             let (a0, a1) = (cells.iter().map(|c| c.0).min().unwrap(), cells.iter().map(|c| c.0).max().unwrap());
             let (b0, b1) = (cells.iter().map(|c| c.1).min().unwrap(), cells.iter().map(|c| c.1).max().unwrap());
             let w = (a1 - a0 + 1) as usize;

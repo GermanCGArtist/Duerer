@@ -1,5 +1,13 @@
 # Dürer changelog
 
+## v0.1.7 (2026-11-04)
+
+* **Faster USDC writing:** chunk layers are authored directly as openusd SdfData (no USDA text +
+  parse), encoded in memory and written with one syscall; FxHash for the vertex/greedy maps.
+  Full region: 2.36 s → 1.43 s on 14 threads, 8.87 s → 5.23 s on 1 thread.
+* Output is value-identical to v0.1.6 (pxr comparison of the full region: 0 differences).
+* New dependency: `rustc-hash`. 44 tests.
+
 ## v0.1.6 (2026-11-04)
 
 * **Emissive block lights:** vanilla light levels for ~40 light-emitting blocks (state-aware), emissive

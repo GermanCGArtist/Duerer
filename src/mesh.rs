@@ -16,6 +16,7 @@
 use crate::anvil::{ChunkColumn, SectionBlocks};
 use crate::model::{default_uv, face_corners, Baked, Dir, Fluid};
 use crate::registry::AIR;
+use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub struct Tile {
@@ -219,13 +220,13 @@ impl Tile {
 #[derive(Default)]
 pub struct MeshBuf {
     pub points: Vec<[f32; 3]>,
-    pmap: HashMap<[i32; 3], u32>,
+    pmap: FxHashMap<[i32; 3], u32>,
     pub fvi: Vec<u32>,
     pub st: Vec<[f32; 2]>,
-    stmap: HashMap<[i32; 2], u32>,
+    stmap: FxHashMap<[i32; 2], u32>,
     pub sti: Vec<u32>,
     pub normals: Vec<[f32; 3]>,
-    nmap: HashMap<[i32; 3], u32>,
+    nmap: FxHashMap<[i32; 3], u32>,
     pub ni: Vec<u32>,
     pub quads: usize,
 }

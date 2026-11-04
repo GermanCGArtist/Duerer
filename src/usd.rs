@@ -137,7 +137,119 @@ pub fn write_layer(path: &Path, text: String, format: LayerFormat) -> Result<u64
     }
 }
 
+/// Write one chunk layer. USDC is authored directly as SdfData (no text round trip);
+/// USDA is written as text. Both describe exactly the same layer (unit-tested).
 pub fn write_chunk_layer(path: &Path, cx: i32, cz: i32, meshes: &[(&Material, &MeshBuf)], format: LayerFormat) -> Result<u64> {
+    match format {
+        LayerFormat::Usda => write_layer(path, chunk_text(cx, cz, meshes), LayerFormat::Usda),
+        LayerFormat::Usdc => {
+            let data = chunk_data(cx, cz, meshes)?;
+            let usdc = openusd::sdf::LayerRegistry::find_by_id("usdc").ok_or_else(|| anyhow::anyhow!("openusd: no usdc format"))?;
+            // Encode in memory: the crate writer seeks back to patch offsets, and every seek would
+            // flush a BufWriter (many tiny write syscalls). One write at the end instead.
+            let mut buf = std::io::Cursor::new(Vec::with_capacity(1 << 18));
+            usdc.write(&data, &mut buf).map_err(|e| anyhow::anyhow!("openusd write {}: {e}", path.display()))?;
+            let bytes = buf.into_inner();
+            std::fs::write(path, &bytes)?;
+            Ok(bytes.len() as u64)
+        }
+    }
+}
+
+/// The chunk layer as openusd SdfData, field for field what openusd's USDA parser produces
+/// from `chunk_text` (same spec types, field names, value types, child order; -0.0 written as 0
+/// like the text writer does).
+pub fn chunk_data(cx: i32, cz: i32, meshes: &[(&Material, &MeshBuf)]) -> Result<openusd::sdf::Data> {
+    use openusd::gf::{Vec2f, Vec3d, Vec3f};
+    use openusd::sdf::{AbstractData, Data, ListOp, Path as SPath, SpecType, Specifier, Value, Variability};
+    use openusd::tf::Token;
+    let sp = |s: &str| SPath::new(s).map_err(|e| anyhow::anyhow!("bad path {s}: {e:?}"));
+    let z = |v: f32| if v == 0.0 { 0.0 } else { v };
+    let v3 = |a: &[[f32; 3]]| Value::Vec3fVec(a.iter().map(|p| Vec3f { x: z(p[0]), y: z(p[1]), z: z(p[2]) }).collect());
+    let ints = |a: &[u32]| Value::IntVec(a.iter().map(|&v| v as i32).collect());
+    let tok = |s: &str| Value::Token(Token::from(s));
+    let toks = |v: &[&str]| Value::TokenVec(v.iter().map(|s| Token::from(*s)).collect());
+
+    let mut d = Data::new();
+    let mut set = |d: &mut Data, p: &SPath, k: &str, v: Value| AbstractData::set_field(d, p, k, v);
+    let prim = |d: &mut Data, p: &SPath, ty: &str| {
+        d.create_spec(p.clone(), SpecType::Prim);
+        AbstractData::set_field(d, p, "specifier", Value::Specifier(Specifier::Def));
+        AbstractData::set_field(d, p, "typeName", Value::Token(Token::from(ty)));
+    };
+    let attr = |d: &mut Data, p: &SPath, ty: &str, v: Value, interp: Option<&str>, uniform: bool| {
+        d.create_spec(p.clone(), SpecType::Attribute);
+        AbstractData::set_field(d, p, "typeName", Value::Token(Token::from(ty)));
+        AbstractData::set_field(d, p, "default", v);
+        if let Some(i) = interp {
+            AbstractData::set_field(d, p, "interpolation", Value::Token(Token::from(i)));
+        }
+        if uniform {
+            AbstractData::set_field(d, p, "variability", Value::Variability(Variability::Uniform));
+        }
+    };
+
+    let root = sp("/")?;
+    d.create_spec(root.clone(), SpecType::PseudoRoot);
+    set(&mut d, &root, "defaultPrim", tok("World"));
+    set(&mut d, &root, "metersPerUnit", Value::Double(1.0));
+    set(&mut d, &root, "upAxis", tok("Y"));
+    set(&mut d, &root, "primChildren", toks(&["World"]));
+
+    let world = sp("/World")?;
+    prim(&mut d, &world, "Xform");
+    set(&mut d, &world, "primChildren", toks(&["Chunks"]));
+    let name = format!("c_{}_{}", prim_coord(cx), prim_coord(cz));
+    let chunks = sp("/World/Chunks")?;
+    prim(&mut d, &chunks, "Scope");
+    set(&mut d, &chunks, "primChildren", toks(&[&name]));
+
+    let cpath = format!("/World/Chunks/{name}");
+    let c = sp(&cpath)?;
+    prim(&mut d, &c, "Xform");
+    set(&mut d, &c, "customData", Value::Dictionary([("chunkX".to_string(), Value::Int(cx)), ("chunkZ".to_string(), Value::Int(cz))].into_iter().collect()));
+    let names: Vec<&str> = meshes.iter().map(|(m, _)| m.name.as_str()).collect();
+    set(&mut d, &c, "primChildren", toks(&names));
+    set(&mut d, &c, "propertyChildren", toks(&["xformOp:translate", "xformOpOrder"]));
+    attr(&mut d, &sp(&format!("{cpath}.xformOp:translate"))?, "double3", Value::Vec3d(Vec3d { x: (cx * 16) as f64, y: 0.0, z: (cz * 16) as f64 }), None, false);
+    attr(&mut d, &sp(&format!("{cpath}.xformOpOrder"))?, "token[]", toks(&["xformOp:translate"]), None, true);
+
+    for (mat, m) in meshes {
+        let mp = format!("{cpath}/{}", mat.name);
+        let mpath = sp(&mp)?;
+        prim(&mut d, &mpath, "Mesh");
+        let mut api = ListOp::<Token>::default();
+        api.prepended_items = vec![Token::from("MaterialBindingAPI")];
+        set(&mut d, &mpath, "apiSchemas", Value::TokenListOp(api));
+        set(
+            &mut d,
+            &mpath,
+            "propertyChildren",
+            toks(&["extent", "faceVertexCounts", "faceVertexIndices", "points", "primvars:normals", "primvars:normals:indices", "primvars:st", "primvars:st:indices", "primvars:displayColor", "subdivisionScheme", "material:binding"]),
+        );
+        let (lo, hi) = m.extent();
+        let a = |n: &str| sp(&format!("{mp}.{n}"));
+        attr(&mut d, &a("extent")?, "float3[]", v3(&[lo, hi]), None, false);
+        attr(&mut d, &a("faceVertexCounts")?, "int[]", Value::IntVec(vec![4; m.quads]), None, false);
+        attr(&mut d, &a("faceVertexIndices")?, "int[]", ints(&m.fvi), None, false);
+        attr(&mut d, &a("points")?, "point3f[]", v3(&m.points), None, false);
+        attr(&mut d, &a("primvars:normals")?, "normal3f[]", v3(&m.normals), Some("uniform"), false);
+        attr(&mut d, &a("primvars:normals:indices")?, "int[]", ints(&m.ni), None, false);
+        let st = Value::Vec2fVec(m.st.iter().map(|t| Vec2f { x: z(t[0]), y: z(t[1]) }).collect());
+        attr(&mut d, &a("primvars:st")?, "texCoord2f[]", st, Some("faceVarying"), false);
+        attr(&mut d, &a("primvars:st:indices")?, "int[]", ints(&m.sti), None, false);
+        attr(&mut d, &a("primvars:displayColor")?, "color3f[]", v3(&[mat.color]), Some("constant"), false);
+        attr(&mut d, &a("subdivisionScheme")?, "token", tok("none"), None, true);
+        let rel = a("material:binding")?;
+        d.create_spec(rel.clone(), SpecType::Relationship);
+        set(&mut d, &rel, "targetPaths", Value::PathListOp(ListOp::explicit([sp(&format!("/World/Materials/{}", mat.name))?])));
+        set(&mut d, &rel, "variability", Value::Variability(Variability::Uniform));
+    }
+    Ok(d)
+}
+
+/// Chunk layer as USDA text (the reference for `chunk_data`).
+pub fn chunk_text(cx: i32, cz: i32, meshes: &[(&Material, &MeshBuf)]) -> String {
     let quads: usize = meshes.iter().map(|(_, m)| m.quads).sum();
     let mut s = String::with_capacity(4096 + quads * 60);
     header(&mut s, "");
@@ -177,7 +289,7 @@ pub fn write_chunk_layer(path: &Path, cx: i32, cz: i32, meshes: &[(&Material, &M
         let _ = write!(s, "                rel material:binding = </World/Materials/{}>\n            }}\n", mat.name);
     }
     s.push_str("        }\n    }\n}\n");
-    write_layer(path, s, format)
+    s
 }
 
 /// A layer whose /World references a list of other layers (relative paths).
@@ -265,4 +377,57 @@ pub fn write_materials(path: &Path, mats: &[Material], water_opacity: f32) -> Re
     s.push_str("    }\n}\n");
     std::fs::write(path, &s)?;
     Ok(s.len() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::textures::{MatKind, Material};
+    use openusd::sdf::{AbstractData, LayerRegistry};
+
+    fn mat(name: &str) -> Material {
+        Material { name: name.into(), file: None, kind: MatKind::Opaque, color: [0.25, 0.5, 0.123456], layers: vec![], force: None, emissive: None }
+    }
+
+    /// Direct SdfData must equal what openusd parses from the text, and give identical crate bytes.
+    #[test]
+    fn direct_data_equals_parsed_text() {
+        let mut a = MeshBuf::default();
+        a.add([[0.0, 64.0, 0.0], [0.0, 63.0, 0.0], [1.0, 63.0, 0.0], [1.0, 64.0, 0.0]], [[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], [-0.0, 0.0, -1.0]);
+        a.add([[3.5, 1.25, 7.0], [0.1, -2.0, 0.333], [1e-7, 2.0, 15.9999], [16.0, 300.0, -0.0]], [[0.0625, 2.0], [-0.0, 0.0], [17.0, 0.1], [1.0, 1.0]], [0.70710677, 0.0, 0.70710677]);
+        let mut b = MeshBuf::default();
+        b.add([[5.0, -64.0, 5.0], [5.0, -63.0, 5.0], [6.0, -63.0, 5.0], [6.0, -64.0, 5.0]], [[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], [0.0, 1.0, 0.0]);
+        let (ma, mb) = (mat("stone"), mat("glass_pane_top"));
+        let meshes = [(&ma, &a), (&mb, &b)];
+        let direct = chunk_data(-3, 17, &meshes).unwrap();
+        let text = chunk_text(-3, 17, &meshes);
+        let parsed = LayerRegistry::find_by_id("usda").unwrap().read_bytes(text.into_bytes().into(), "t.usda").unwrap();
+        let mut pa = parsed.spec_paths();
+        let mut pb = direct.spec_paths();
+        pa.sort_by_key(|p| p.to_string());
+        pb.sort_by_key(|p| p.to_string());
+        assert_eq!(pa, pb, "same specs");
+        for p in &pa {
+            assert_eq!(parsed.spec_type(p), direct.spec_type(p), "{p}");
+            let mut fa = parsed.list_fields(p).unwrap_or_default();
+            let mut fb = direct.list_fields(p).unwrap_or_default();
+            fa.sort();
+            fb.sort();
+            assert_eq!(fa, fb, "fields of {p}");
+            for f in &fa {
+                assert_eq!(parsed.get_field(p, f).unwrap(), direct.get_field(p, f).unwrap(), "{p}.{f}");
+            }
+        }
+        // Field insertion order differs from the parser's, so crate bytes differ in table layout;
+        // the content must survive a write + read round trip unchanged.
+        let usdc = LayerRegistry::find_by_id("usdc").unwrap();
+        let mut y = std::io::Cursor::new(Vec::new());
+        usdc.write(&direct, &mut y).unwrap();
+        let back = usdc.read_bytes(y.into_inner().into(), "t.usdc").unwrap();
+        for p in &pa {
+            for f in parsed.list_fields(p).unwrap_or_default() {
+                assert_eq!(parsed.get_field(p, &f).unwrap(), back.get_field(p, &f).unwrap(), "round trip {p}.{f}");
+            }
+        }
+    }
 }

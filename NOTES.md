@@ -1,4 +1,4 @@
-# Dürer v0.1.6 – Notes
+# Dürer v0.1.7 – Notes
 
 (Earlier notes carried over; version additions at the end.)
 
@@ -350,3 +350,43 @@ the server's torch-lit city, glowing tower interiors through stained glass, lava
   help other renderers too (TODO in light.rs).
 * Export timing looked slower (3.1 s) during a load spike (load average 42 from other processes);
   back-to-back runs of v0.1.5 and v0.1.6 are equal (2.1–2.5 s).
+
+## v0.1.7 additions (2026-11-04): faster USDC writing
+
+### What changed
+1. **Direct SdfData authoring.** `usd::chunk_data` builds the chunk layer as an `openusd::sdf::Data`
+   with exactly the specs, fields and value types openusd's USDA parser produces from `chunk_text`
+   (pseudo-root metadata, `specifier`/`typeName`/`primChildren`/`propertyChildren`, typed
+   `default` values, `interpolation`, uniform `variability`, prepended `apiSchemas`, explicit
+   `targetPaths`, `customData`). `-0.0` is written as `0` like the text writer. The text path
+   (`chunk_text`) stays for `--format usda` and as the reference.
+2. **In-memory encoding.** openusd's crate writer seeks back to patch offsets; every seek flushed the
+   `BufWriter`, which showed up as ~12 % of samples in `write`/`lseek`. The layer is now encoded into a
+   `Vec` and written with one call.
+3. **Fast hashing** (`rustc-hash` FxHashMap) for the vertex/UV/normal dedup maps and the greedy buckets
+   (SipHash was visible in the profile). The greedy buckets are sorted before merging, so the output is
+   unchanged.
+
+### Verification
+* Unit test: direct data == parsed text for every spec/field/value (incl. -0.0, odd floats, two meshes),
+  plus write → read round trip through the crate format.
+  Crate *bytes* differ from the text path's, because fields are inserted in a different order (table
+  layout only).
+* Real data: full region r.-1.-1 compared with pxr against v0.1.6 (text round trip):
+  34 670 prims, 965 828 properties, **0 differences**. Validation passes, Blender imports the same
+  2 107 710 polygons; output byte-identical across 1/14 threads and across repeated runs.
+
+### Timing (alternating v0.1.6 / v0.1.7 back to back, 3 runs each, best shown)
+
+| r.-1.-1 | v0.1.6 | v0.1.7 |
+|---|---|---|
+| total, 14 threads | 2.36 s | 1.43 s (−39 %) |
+| mesh+write, 14 threads | 1.57 s | 0.63 s |
+| total, 1 thread | 8.87 s | 5.23 s (−41 %) |
+| mesh+write, 1 thread | 7.57 s | 3.96 s |
+
+### What is left
+* The cave flood fill (0.5 s, single-threaded) is now about a third of the 14-thread time. Parallelising it
+  per vertical slab, or seeding from the heightmap, is the next CPU win.
+* Blender's import (~14.6 s) is dominated by creating ~32 k objects (one mesh per material per chunk).
+  Fewer, larger meshes (e.g. per region and material) would help Blender more than any further writer work.
