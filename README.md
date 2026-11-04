@@ -1,4 +1,4 @@
-# Dürer v0.1.5
+# Dürer v0.1.6
 
 Fast, multithreaded CLI that exports Minecraft Java worlds (1.18+, tested with 26.1.2 /
 DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) for Blender (Cycles).
@@ -8,10 +8,10 @@ DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) f
 Requires Rust ≥ 1.96 (openusd's MSRV; tested with cargo 1.99.1).
 
 ```bash
-cd Versions/v0.1.5
+cd Versions/v0.1.6
 cargo build --release
 cp target/release/duerer bin/
-cargo test --release          # 42 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
+cargo test --release          # 43 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
 ```
 
 `bin/duerer` is the built binary of this version (macOS arm64). You can delete `target/` to
@@ -24,7 +24,7 @@ duerer info <world-dir>
 duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x1,z1,x2,z2]
               [--dimension overworld|the_nether|the_end|ns:id] [--threads N]
               [--client-jar <jar>] [--no-textures] [--no-cave-cull] [--no-wall-seeds]
-              [--open-edges] [--water-opacity F] [--format usdc|usda] [--no-greedy] [--no-biome-tint] [--biome-blend R] [--tint-step S] [--texture-scale N]
+              [--open-edges] [--water-opacity F] [--format usdc|usda] [--no-greedy] [--no-biome-tint] [--biome-blend R] [--tint-step S] [--light-strength K] [--no-emission] [--texture-scale N]
 ```
 
 * `--region` is a **block** box (inclusive) in x/z. Use `=` for negative values:
@@ -65,6 +65,14 @@ duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x
   game (4 lines, centred, dye colour darkened ×0.4, glowing text → emissive). Banners stack every
   pattern layer with its dye colour. Not yet: player skins (Steve is used), hanging signs, decorated pots,
   bells, conduits, lectern/enchanting books, unifont-only characters (CJK).
+* **Emissive block lights (since v0.1.6):** light-emitting blocks (torches, lanterns, glowstone, sea
+  lanterns, froglights, lit furnaces/lamps/campfires/candles/copper bulbs, lava, …) get emissive materials
+  with the vanilla light level. Only the glowing part of a texture emits: full-bright blocks emit everywhere,
+  small sources through a brightness mask (torch flame, lantern window), and blocks with a dedicated glow
+  texture only through it (jack o'lantern face, furnace front). Strength = `--light-strength` (default 4)
+  × level/15, with a boost of up to 30× for small glowing areas. Implemented with UsdUVTexture `scale` on
+  an `_emit.png` texture; Blender 5.3 turns that into a multiply node. Night scenes: `blender_render.py …
+  night=0.03 exposure=1.5`.
 * `--texture-scale 8` writes nearest-neighbour upscaled PNGs, so renderers that filter linearly
   stay crisp. Alternatively set Image Texture interpolation to *Closest* in Blender
   (`tools/blender_render.py` does that).
@@ -102,7 +110,7 @@ Blender loads everything anyway. Payloads are a one-line change later.
 * `tools/compare_area.py <a/world.usda> <b/world.usda>`: total surface area per (material,
   face direction). Greedy and non-greedy exports of the same area must match exactly.
 * `tools/blender_render.py`: headless Blender import plus Cycles renders (oblique + top-down; optional
-  close-up with `cam=x,y,z target=x,y,z [lens=mm] [lamp=W] [name=file]` in Minecraft coordinates;
+  close-up with `cam=x,y,z target=x,y,z [lens=mm] [lamp=W] [night=moon] [exposure=EV] [name=file]` in Minecraft coordinates;
   `lamp` adds a point light at the camera for enclosed interiors):
   `"/Applications/Blender 5.app/Contents/MacOS/Blender" -b --factory-startup -P tools/blender_render.py -- <world.usda> <out-dir> [samples] [res]`
 

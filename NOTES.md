@@ -1,4 +1,4 @@
-# Dürer v0.1.5 – Notes
+# Dürer v0.1.6 – Notes
 
 (Earlier notes carried over; version additions at the end.)
 
@@ -316,3 +316,37 @@ camera light for checks. Emissive block lights are a good next step.
 ### Results (r.-1.-1)
 2 107 710 faces (+707 glyph quads), 487 materials, 77.2 MB, 2.03 s on 14 threads, 711 glyphs, 0 missing
 characters, 0 states without geometry; output byte-identical for 1 vs 14 threads. 42 unit tests.
+
+## v0.1.6 additions (2026-11-04): emissive block lights
+
+### How emission gets into Blender
+Test stage in Blender 5.3: `emissiveColor` connected to a UsdUVTexture with `inputs:scale = (6,6,6,1)` is
+imported as Image Texture → Vector Math (multiply 6) → Emission Color. So emission brighter than 1.0 works
+through plain UsdPreviewSurface; the emission texture itself stays an 8-bit PNG.
+
+### Rules
+* `light.rs`: vanilla light levels, including state-dependent ones (`lit`, `candles`, `pickles`,
+  `charges`, `berries`, oxidation of copper bulbs).
+* Emission mode: Full (glowstone, sea lantern, shroomlight, froglights, lit redstone lamp, lava, fire,
+  end rod, nether portal), otherwise Masked: pixels with luminance ≥ 65 % of the texture's brightest pixel.
+* If a light block uses a dedicated glow texture (name ends in `_on`, or contains `_lit`/`_fire`, starts
+  with `fire`, or is `jack_o_lantern`), only those faces emit: furnace front, jack o'lantern face, campfire
+  fire/lit logs. (A first build matched "fire" inside "campfire_log"; fixed and covered by a test.)
+* Strength = light_strength × level/15 × boost, boost = clamp(0.25 / emitting texture fraction, 1, 30).
+  Glowstone = 4.0, a torch ≈ 13× more per pixel because only a few flame pixels glow.
+* Emissive variants are separate materials (`<name>_l<level>`), so a pumpkin side never glows just
+  because a jack o'lantern uses the same texture.
+
+### Results (r.-1.-1)
+17 emissive materials (torch, lantern, glowstone, sea lantern, shroomlight, campfire fire/lit logs,
+redstone torch, glow lichen, magma, lava, nether portal, enchanting table, amethyst, brown mushroom).
+Geometry unchanged (2 107 710 faces); output identical for 1 vs 14 threads. Night render (moon 0.03, 96 spp):
+the server's torch-lit city, glowing tower interiors through stained glass, lava pockets in the cut walls.
+
+### Calibration / TODO
+* `--light-strength 4` is chosen by eye for night renders with exposure +1.5; no physical calibration
+  against in-game light levels yet.
+* Many small emitters converge slowly in Cycles. Optional UsdLux sphere lights for torches/lanterns would
+  help other renderers too (TODO in light.rs).
+* Export timing looked slower (3.1 s) during a load spike (load average 42 from other processes);
+  back-to-back runs of v0.1.5 and v0.1.6 are equal (2.1–2.5 s).

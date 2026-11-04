@@ -84,6 +84,13 @@ sun_data.angle = math.radians(3)
 sun = bpy.data.objects.new("Sun", sun_data)
 scene.collection.objects.link(sun)
 sun.rotation_euler = (math.radians(50), math.radians(10), math.radians(35))
+if "night" in opts:  # night=<moon strength>: dark sky, dim bluish moon, lit only by emissive blocks
+    bg.inputs[0].default_value = (0.02, 0.03, 0.06, 1)
+    bg.inputs[1].default_value = 0.3
+    sun_data.energy = float(opts["night"])
+    sun_data.color = (0.7, 0.8, 1.0)
+if "exposure" in opts:
+    scene.view_settings.exposure = float(opts["exposure"])
 
 cam_data = bpy.data.cameras.new("Cam")
 cam_data.clip_end = 10000

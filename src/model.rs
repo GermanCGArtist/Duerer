@@ -150,6 +150,8 @@ pub struct Baker<'a> {
     names: HashMap<String, u32>,
     /// Biome-tint templates: texture layers (tex, biome-tinted?) and forced material kind.
     pub templates: Vec<(Vec<(String, bool)>, Option<MatKind>)>,
+    /// Emissive materials for light blocks (off with --no-emission).
+    pub emission: bool,
     tpl_index: HashMap<(Vec<(String, bool)>, Option<MatKind>), u32>,
 }
 
@@ -282,7 +284,7 @@ fn applied_from(v: &Value) -> Option<Applied> {
 impl<'a> Baker<'a> {
     pub fn new(assets: &'a Assets, mats: Materials) -> Self {
         let flat = assets.is_empty();
-        Baker { assets, mats, flat, blockstates: HashMap::new(), models: HashMap::new(), names: HashMap::new(), templates: Vec::new(), tpl_index: HashMap::new() }
+        Baker { assets, mats, flat, blockstates: HashMap::new(), models: HashMap::new(), names: HashMap::new(), templates: Vec::new(), tpl_index: HashMap::new(), emission: true }
     }
 
     fn name_id(&mut self, n: &str) -> u32 {
@@ -390,7 +392,7 @@ impl<'a> Baker<'a> {
         let fluid = Self::fluid_of(s);
         let fluid_mat = match (fluid, self.flat) {
             (Fluid::Water, false) => self.mats.get(self.assets, &[Layer { tex: "minecraft:block/water_still".into(), tint: Some(default_color(TintKind::Water)) }], Some(MatKind::Water))?,
-            (Fluid::Lava, false) => self.mats.get(self.assets, &[Layer { tex: "minecraft:block/lava_still".into(), tint: None }], Some(MatKind::Lava))?,
+            (Fluid::Lava, false) => self.mats.get_emit(self.assets, &[Layer { tex: "minecraft:block/lava_still".into(), tint: None }], Some(MatKind::Lava), self.emission.then_some(crate::light::Emit { mode: crate::light::EmitMode::Full, level: 15 }))?,
             (Fluid::Water, true) => self.mats.flat("water", [0.25, 0.46, 0.89], MatKind::Water),
             (Fluid::Lava, true) => self.mats.flat("lava", [0.85, 0.4, 0.1], MatKind::Lava),
             _ => 0,
@@ -426,7 +428,24 @@ impl<'a> Baker<'a> {
                 }
             }
         }
-        let quads: Vec<Quad> = quads.into_iter().flatten().collect();
+        let mut quads: Vec<Quad> = quads.into_iter().flatten().collect();
+        // Light-emitting blocks: emissive variants of their materials. If the block has a
+        // dedicated "glowing" texture (furnace_front_on, jack_o_lantern, campfire fire), only
+        // that one emits.
+        let level = if self.flat || !self.emission { 0 } else { crate::light::light_level(s) };
+        if level > 0 {
+            let e = crate::light::Emit { mode: crate::light::emit_mode(s), level };
+            let restricted = quads.iter().any(|q| self.mats.list[q.mat as usize].layers.iter().any(|l| crate::light::is_glow_texture(&l.tex)));
+            for q in quads.iter_mut() {
+                let (layers, force) = {
+                    let m = &self.mats.list[q.mat as usize];
+                    (m.layers.clone(), m.force)
+                };
+                if !restricted || layers.iter().any(|l| crate::light::is_glow_texture(&l.tex)) {
+                    q.mat = self.mats.get_emit(self.assets, &layers, force, Some(e))?;
+                }
+            }
+        }
         // Coverage of each cube side on a 16x16 grid (several quads may tile one side,
         // e.g. the back of a stair is two half-height quads).
         let mut cov_geom = [[false; 256]; 6];
@@ -730,6 +749,21 @@ mod tests {
         let water = b.bake(&st("water", &[("level", "0")])).unwrap();
         assert_eq!(water.fluid, Fluid::Water);
         assert!(water.quads.is_empty() && !water.no_geometry);
+
+        // light blocks
+        let torch = b.bake(&st("torch", &[])).unwrap();
+        let m = &b.mats.list[torch.quads[0].mat as usize];
+        assert!(m.emissive.as_ref().is_some_and(|(_, k)| *k > 4.0), "torch emits with a small-area boost: {:?}", m.emissive);
+        let gs = b.bake(&st("glowstone", &[])).unwrap();
+        let k = b.mats.list[gs.quads[0].mat as usize].emissive.as_ref().unwrap().1;
+        assert!((k - 4.0).abs() < 1e-3, "full-bright level 15 = light_strength: {k}");
+        let fur = b.bake(&st("furnace", &[("facing", "north"), ("lit", "true")])).unwrap();
+        let emitting: Vec<&str> = fur.quads.iter().filter(|q| b.mats.list[q.mat as usize].emissive.is_some()).map(|q| b.mats.list[q.mat as usize].name.as_str()).collect();
+        assert_eq!(emitting.len(), 1, "only the lit front emits: {emitting:?}");
+        let off = b.bake(&st("furnace", &[("facing", "north"), ("lit", "false")])).unwrap();
+        assert!(off.quads.iter().all(|q| b.mats.list[q.mat as usize].emissive.is_none()));
+        let jack = b.bake(&st("jack_o_lantern", &[("facing", "north")])).unwrap();
+        assert_eq!(jack.quads.iter().filter(|q| b.mats.list[q.mat as usize].emissive.is_some()).count(), 1, "only the face glows");
 
         // 26.x object-form textures ({"sprite": ..., "force_translucent": true})
         let glass = b.bake(&st("glass", &[])).unwrap();

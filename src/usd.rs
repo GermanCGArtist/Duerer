@@ -234,7 +234,7 @@ pub fn write_materials(path: &Path, mats: &[Material], water_opacity: f32) -> Re
             (MatKind::Glow, Some(_)) => {
                 let _ = writeln!(s, "                float inputs:opacity.connect = <{base}/Texture.outputs:a>\n                float inputs:opacityThreshold = 0.5\n                color3f inputs:emissiveColor.connect = <{base}/Texture.outputs:rgb>");
             }
-            (MatKind::Lava, Some(_)) => {
+            (MatKind::Lava, Some(_)) if m.emissive.is_none() => {
                 let _ = writeln!(s, "                color3f inputs:emissiveColor.connect = <{base}/Texture.outputs:rgb>");
             }
             (MatKind::Lava, None) => {
@@ -242,7 +242,18 @@ pub fn write_materials(path: &Path, mats: &[Material], water_opacity: f32) -> Re
             }
             _ => {}
         }
+        if m.emissive.is_some() {
+            let _ = writeln!(s, "                color3f inputs:emissiveColor.connect = <{base}/Emission.outputs:rgb>");
+        }
         s.push_str("                token outputs:surface\n            }\n");
+        if let Some((efile, k)) = &m.emissive {
+            // UsdUVTexture `scale` multiplies the texture: emission brighter than 1.0
+            // (Blender 5.x turns it into a Vector Math multiply node).
+            let _ = write!(
+                s,
+                "\n            def Shader \"Emission\"\n            {{\n                uniform token info:id = \"UsdUVTexture\"\n                asset inputs:file = @./{efile}@\n                float2 inputs:st.connect = <{base}/Primvar.outputs:result>\n                float4 inputs:scale = ({k}, {k}, {k}, 1)\n                token inputs:wrapS = \"repeat\"\n                token inputs:wrapT = \"repeat\"\n                token inputs:sourceColorSpace = \"sRGB\"\n                float3 outputs:rgb\n            }}\n"
+            );
+        }
         if let Some(file) = &m.file {
             let _ = write!(
                 s,

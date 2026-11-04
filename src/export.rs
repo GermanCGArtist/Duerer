@@ -37,6 +37,8 @@ pub struct Options {
     pub biome_tint: bool,
     pub biome_blend: i32,
     pub tint_step: u8,
+    pub light_strength: f32,
+    pub emission: bool,
     pub texture_scale: u32,
     pub command_line: String,
 }
@@ -136,7 +138,10 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
     std::fs::create_dir_all(o.out.join("textures"))?;
 
     let reg = Registry::new();
-    let mut baker = Baker::new(&assets, Materials::new(o.out.clone(), o.texture_scale));
+    let mut mats = Materials::new(o.out.clone(), o.texture_scale);
+    mats.light_strength = o.light_strength;
+    let mut baker = Baker::new(&assets, mats);
+    baker.emission = o.emission;
     let mut baked: Vec<Baked> = Vec::new();
     let color_maps = crate::biome::ColorMaps::load(&assets);
     let mut biome_colors: Vec<[[u8; 3]; 4]> = Vec::new();
@@ -426,6 +431,8 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         "tint_step": o.tint_step,
         "biomes_seen": reg.biome_names().len().saturating_sub(1),
         "tint_materials": tint_map.len(),
+        "emissive_materials": baker.mats.list.iter().filter(|m| m.emissive.is_some()).count(),
+        "light_strength": o.light_strength,
         "block_entity_extras": extra_count,
         "sign_glyphs": sign_glyphs,
         "missing_glyphs": missing_glyphs,

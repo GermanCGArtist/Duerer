@@ -46,10 +46,17 @@ pub struct Material {
     pub kind: MatKind,
     /// Average colour (linear-ish sRGB 0..1), used as displayColor and flat fallback.
     pub color: [f32; 3],
+    /// Layer stack and forced kind this material was made from (to derive emissive variants).
+    pub layers: Vec<Layer>,
+    pub force: Option<MatKind>,
+    /// Emission texture (relative path) and strength multiplier.
+    pub emissive: Option<(String, f32)>,
 }
 
 pub struct Materials {
-    map: HashMap<(Vec<Layer>, Option<MatKind>), u32>,
+    map: HashMap<(Vec<Layer>, Option<MatKind>, Option<crate::light::Emit>), u32>,
+    /// Emission strength for a light level 15 full-bright surface (`--light-strength`).
+    pub light_strength: f32,
     pub list: Vec<Material>,
     images: HashMap<String, Option<RgbaImage>>,
     names: HashSet<String>,
@@ -57,6 +64,26 @@ pub struct Materials {
     scale: u32,
     pub missing_textures: Vec<String>,
     pub animated_cropped: Vec<String>,
+}
+
+/// Emission texture for a material: all visible pixels (Full) or only the bright ones (Masked,
+/// luminance >= 65 % of the brightest pixel). Returns the image and the emitting fraction of the
+/// whole texture area.
+pub fn emission_image(img: &RgbaImage, mode: crate::light::EmitMode) -> (RgbaImage, f32) {
+    let lum = |p: &image::Rgba<u8>| 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32;
+    let max = img.pixels().filter(|p| p[3] > 0).map(lum).fold(0.0, f32::max);
+    let mut out = RgbaImage::new(img.width(), img.height());
+    let mut n = 0u32;
+    for (o, p) in out.pixels_mut().zip(img.pixels()) {
+        let on = p[3] > 0 && (mode == crate::light::EmitMode::Full || lum(p) >= 0.65 * max);
+        *o = if on {
+            n += 1;
+            image::Rgba([p[0], p[1], p[2], 255])
+        } else {
+            image::Rgba([0, 0, 0, 255])
+        };
+    }
+    (out, n as f32 / (img.width() * img.height()).max(1) as f32)
 }
 
 pub fn sanitize(s: &str) -> String {
@@ -81,6 +108,7 @@ impl Materials {
             names: HashSet::new(),
             out_root,
             scale: scale.max(1),
+            light_strength: 4.0,
             missing_textures: Vec::new(),
             animated_cropped: Vec::new(),
         }
@@ -123,13 +151,13 @@ impl Materials {
 
     /// Flat-colour material (no texture). Used when no assets are available.
     pub fn flat(&mut self, key: &str, color: [f32; 3], kind: MatKind) -> u32 {
-        let k = (vec![Layer { tex: format!("flat:{key}"), tint: None }], Some(kind));
+        let k = (vec![Layer { tex: format!("flat:{key}"), tint: None }], Some(kind), None);
         if let Some(&id) = self.map.get(&k) {
             return id;
         }
         let name = self.unique_name(key);
         let id = self.list.len() as u32;
-        self.list.push(Material { name, file: None, kind, color });
+        self.list.push(Material { name, file: None, kind, color, layers: vec![], force: Some(kind), emissive: None });
         self.map.insert(k, id);
         id
     }
@@ -137,7 +165,12 @@ impl Materials {
     /// Get or create the material for a layer stack. `force` overrides the kind
     /// detected from alpha (used for water and lava).
     pub fn get(&mut self, assets: &Assets, layers: &[Layer], force: Option<MatKind>) -> Result<u32> {
-        let key = (layers.to_vec(), force);
+        self.get_emit(assets, layers, force, None)
+    }
+
+    /// Like `get`, plus an emission spec for light-emitting blocks.
+    pub fn get_emit(&mut self, assets: &Assets, layers: &[Layer], force: Option<MatKind>, emit: Option<crate::light::Emit>) -> Result<u32> {
+        let key = (layers.to_vec(), force, emit);
         if let Some(&id) = self.map.get(&key) {
             return Ok(id);
         }
@@ -184,10 +217,13 @@ impl Materials {
             let cut: String = name_base.chars().take(48).collect();
             name_base = format!("{cut}_h{:08x}", h as u32);
         }
+        if let Some(e) = emit {
+            name_base.push_str(&format!("_l{}", e.level));
+        }
         let name = self.unique_name(&name_base);
         let id = self.list.len() as u32;
         let mat = match base {
-            None => Material { name, file: None, kind: force.unwrap_or(MatKind::Opaque), color: [1.0, 0.0, 1.0] },
+            None => Material { name, file: None, kind: force.unwrap_or(MatKind::Opaque), color: [1.0, 0.0, 1.0], layers: layers.to_vec(), force, emissive: None },
             Some(img) => {
                 let (mut sum, mut n) = ([0f64; 3], 0f64);
                 let (mut any_partial, mut any_zero) = (false, false);
@@ -214,13 +250,34 @@ impl Materials {
                 let color = if n > 0.0 { [(sum[0] / n / 255.0) as f32, (sum[1] / n / 255.0) as f32, (sum[2] / n / 255.0) as f32] } else { [0.5; 3] };
                 let rel = format!("textures/{name}.png");
                 let out = self.out_root.join(&rel);
-                let img = if self.scale > 1 {
-                    image::imageops::resize(&img, img.width() * self.scale, img.height() * self.scale, image::imageops::FilterType::Nearest)
-                } else {
-                    img
+                let up = |i: &RgbaImage| -> RgbaImage {
+                    if self.scale > 1 {
+                        image::imageops::resize(i, i.width() * self.scale, i.height() * self.scale, image::imageops::FilterType::Nearest)
+                    } else {
+                        i.clone()
+                    }
                 };
-                img.save(&out)?;
-                Material { name, file: Some(rel), kind, color }
+                let emissive = match emit {
+                    Some(e) => {
+                        let (eimg, frac) = emission_image(&img, e.mode);
+                        if frac > 0.0 {
+                            // Small glowing areas (torch flame) get a boost so their light output
+                            // is closer to the game's, where only the light level counts.
+                            let boost = match e.mode {
+                                crate::light::EmitMode::Full => 1.0,
+                                crate::light::EmitMode::Masked => (0.25 / frac).clamp(1.0, 30.0),
+                            };
+                            let erel = format!("textures/{name}_emit.png");
+                            up(&eimg).save(self.out_root.join(&erel))?;
+                            Some((erel, self.light_strength * e.level as f32 / 15.0 * boost))
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                };
+                up(&img).save(&out)?;
+                Material { name, file: Some(rel), kind, color, layers: layers.to_vec(), force, emissive }
             }
         };
         self.list.push(mat);

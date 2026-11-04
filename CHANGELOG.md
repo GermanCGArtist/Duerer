@@ -1,5 +1,14 @@
 # Dürer changelog
 
+## v0.1.6 (2026-11-04)
+
+* **Emissive block lights:** vanilla light levels for ~40 light-emitting blocks (state-aware), emissive
+  materials via a masked `_emit.png` plus UsdUVTexture `scale` (works in Blender 5.3). Only the glowing
+  part emits (torch flame, lantern window, furnace front, jack o'lantern face); small sources are
+  boosted. Lava emits too.
+* New `--light-strength K` (default 4) and `--no-emission`.
+* `blender_render.py`: `night=` and `exposure=` options. 43 tests.
+
 ## v0.1.5 (2026-11-04)
 
 * **Sign text** from block-entity NBT: Minecraft bitmap font (incl. umlauts and ©), the game's layout and colours,

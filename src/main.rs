@@ -9,6 +9,7 @@ mod entity;
 mod export;
 mod font;
 mod greedy;
+mod light;
 mod mesh;
 mod model;
 mod nbt;
@@ -80,6 +81,13 @@ enum Cmd {
         /// Tint colour quantisation step per channel (bigger = fewer materials)
         #[arg(long, default_value_t = 8)]
         tint_step: u8,
+        /// Emission strength of a light-level-15 full-bright surface (glowstone). Small sources
+        /// (torches) are boosted by their small glowing area.
+        #[arg(long, default_value_t = 4.0)]
+        light_strength: f32,
+        /// No emissive materials for light-emitting blocks
+        #[arg(long)]
+        no_emission: bool,
         /// Do not treat the tile border as an opening when flood-filling caves (more aggressive culling)
         #[arg(long)]
         no_wall_seeds: bool,
@@ -118,7 +126,7 @@ fn main() -> Result<()> {
                 println!("client jar:   {}", world::find_client_jar(&v).map(|p| p.display().to_string()).unwrap_or("not found".into()));
             }
         }
-        Cmd::Export { world, out, resourcepacks, region, dimension, threads, client_jar, no_textures, no_cave_cull, open_edges, water_opacity, format, no_greedy, no_biome_tint, biome_blend, tint_step, no_wall_seeds, texture_scale } => {
+        Cmd::Export { world, out, resourcepacks, region, dimension, threads, client_jar, no_textures, no_cave_cull, open_edges, water_opacity, format, no_greedy, no_biome_tint, biome_blend, tint_step, light_strength, no_emission, no_wall_seeds, texture_scale } => {
             if let Some(n) = threads {
                 rayon::ThreadPoolBuilder::new().num_threads(n).build_global()?;
             }
@@ -138,6 +146,8 @@ fn main() -> Result<()> {
                 biome_tint: !no_biome_tint,
                 biome_blend: biome_blend.clamp(0, 7),
                 tint_step: tint_step.max(1),
+                light_strength: light_strength.max(0.0),
+                emission: !no_emission,
                 format: if format == "usda" { usd::LayerFormat::Usda } else { usd::LayerFormat::Usdc },
                 texture_scale,
                 command_line: std::env::args().collect::<Vec<_>>().join(" "),
