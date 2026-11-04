@@ -1,0 +1,11 @@
+# build output
+/target/
+/bin/
+**/__pycache__/
+*.pyc
+.DS_Store
+# test exports, worlds and caches never belong in git
+/export/
+/exampleworld/
+*.mca
+viewer_cache/

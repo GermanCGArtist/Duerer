@@ -1,0 +1,490 @@
+//! Dense block tile (export chunks + 1-chunk halo), sky-visibility flood fill, and
+//! per-chunk meshing with face culling.
+//!
+//! Culling rules for a quad with a `cullface` direction d:
+//!   * the neighbour's side facing us is fully covered by an opaque quad → hidden
+//!   * glass-like blocks hide faces against the same block
+//!   * cave culling: the neighbour cell must be reachable from the sky (flood fill)
+//! Quads without a cullface (plants, inner stair faces) are kept if their own cell is
+//! reachable from the sky.
+//!
+//! TODO(lod): a coarse LOD could reuse `Tile` (e.g. 2×2×2 majority downsample, or one
+//!   point per visible top face) and write a `lod1` variant next to the full mesh.
+//! TODO(greedy): merging coplanar same-material faces needs repeat-wrapped UVs; would
+//!   cut file size ~3–5× on flat terrain.
+
+use crate::anvil::{ChunkColumn, SectionBlocks};
+use crate::model::{default_uv, face_corners, Baked, Dir, Fluid};
+use crate::registry::AIR;
+use std::collections::{BTreeMap, HashMap};
+
+pub struct Tile {
+    pub cx0: i32,
+    pub cz0: i32,
+    pub wc: usize,
+    pub dc: usize,
+    pub min_y: i32,
+    pub height: usize,
+    pub dx: usize,
+    pub dz: usize,
+    pub blocks: Vec<u16>,
+    pub visible: Vec<u64>,
+}
+
+/// Lookup result for a cell.
+#[derive(Clone, Copy)]
+pub enum Cell {
+    Block(u16, bool),
+    /// Below the world: opaque, never visible.
+    Below,
+}
+
+impl Tile {
+    pub fn new(cx0: i32, cz0: i32, wc: usize, dc: usize, min_y: i32, height: usize) -> Self {
+        let (dx, dz) = (wc * 16, dc * 16);
+        let n = dx * dz * height;
+        Tile { cx0, cz0, wc, dc, min_y, height, dx, dz, blocks: vec![AIR; n], visible: vec![0; n.div_ceil(64)] }
+    }
+
+    #[inline]
+    pub fn idx(&self, lx: usize, ly: usize, lz: usize) -> usize {
+        (ly * self.dz + lz) * self.dx + lx
+    }
+
+    pub fn insert(&mut self, c: &ChunkColumn) {
+        let lcx = (c.cx - self.cx0) as usize;
+        let lcz = (c.cz - self.cz0) as usize;
+        for (sy, sec) in &c.sections {
+            let base_y = sy * 16 - self.min_y;
+            if base_y < 0 || base_y as usize + 16 > self.height {
+                continue;
+            }
+            for y in 0..16 {
+                for z in 0..16 {
+                    let row = self.idx(lcx * 16, base_y as usize + y, lcz * 16 + z);
+                    match sec {
+                        SectionBlocks::Uniform(id) => self.blocks[row..row + 16].fill(*id),
+                        SectionBlocks::Dense(a) => self.blocks[row..row + 16].copy_from_slice(&a[y * 256 + z * 16..y * 256 + z * 16 + 16]),
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn vis(&self, i: usize) -> bool {
+        self.visible[i >> 6] >> (i & 63) & 1 != 0
+    }
+    #[inline]
+    fn set_vis(&mut self, i: usize) {
+        self.visible[i >> 6] |= 1 << (i & 63);
+    }
+
+    /// Cell at world coordinates.
+    #[inline]
+    pub fn cell(&self, x: i32, y: i32, z: i32) -> Cell {
+        let ly = y - self.min_y;
+        if ly < 0 {
+            return Cell::Below;
+        }
+        let lx = x - self.cx0 * 16;
+        let lz = z - self.cz0 * 16;
+        if ly as usize >= self.height || lx < 0 || lz < 0 || lx as usize >= self.dx || lz as usize >= self.dz {
+            return Cell::Block(AIR, true);
+        }
+        let i = self.idx(lx as usize, ly as usize, lz as usize);
+        Cell::Block(self.blocks[i], self.vis(i))
+    }
+
+    /// Mark every non-opaque cell reachable from the sky (and, conservatively, from
+    /// the tile's outer walls, since caves may continue beyond the halo).
+    pub fn flood(&mut self, opaque: &[bool], seed_walls: bool) -> usize {
+        let (dx, dz, h) = (self.dx, self.dz, self.height);
+        let mut stack: Vec<u32> = Vec::new();
+        // Column pass from the top.
+        for z in 0..dz {
+            for x in 0..dx {
+                for y in (0..h).rev() {
+                    let i = self.idx(x, y, z);
+                    if opaque[self.blocks[i] as usize] {
+                        break;
+                    }
+                    self.set_vis(i);
+                }
+            }
+        }
+        // Seeds: horizontal neighbours of column-visible cells that the column pass missed.
+        for y in 0..h {
+            for z in 0..dz {
+                for x in 0..dx {
+                    let i = self.idx(x, y, z);
+                    if !self.vis(i) {
+                        let wall = x == 0 || z == 0 || x == dx - 1 || z == dz - 1;
+                        if seed_walls && wall && !opaque[self.blocks[i] as usize] {
+                            self.set_vis(i);
+                            stack.push(i as u32);
+                        }
+                        continue;
+                    }
+                    let nb = [(x > 0).then(|| i - 1), (x + 1 < dx).then(|| i + 1), (z > 0).then(|| i - dx), (z + 1 < dz).then(|| i + dx)];
+                    for j in nb.into_iter().flatten() {
+                        if !self.vis(j) && !opaque[self.blocks[j] as usize] {
+                            self.set_vis(j);
+                            stack.push(j as u32);
+                        }
+                    }
+                }
+            }
+        }
+        let layer = dx * dz;
+        while let Some(i) = stack.pop() {
+            let i = i as usize;
+            let x = i % dx;
+            let z = (i / dx) % dz;
+            let y = i / layer;
+            let nb = [
+                (x > 0).then(|| i - 1),
+                (x + 1 < dx).then(|| i + 1),
+                (z > 0).then(|| i - dx),
+                (z + 1 < dz).then(|| i + dx),
+                (y > 0).then(|| i - layer),
+                (y + 1 < h).then(|| i + layer),
+            ];
+            for j in nb.into_iter().flatten() {
+                if !self.vis(j) && !opaque[self.blocks[j] as usize] {
+                    self.set_vis(j);
+                    stack.push(j as u32);
+                }
+            }
+        }
+        self.visible.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    pub fn mark_all_visible(&mut self) {
+        self.visible.fill(u64::MAX);
+    }
+}
+
+#[derive(Default)]
+pub struct MeshBuf {
+    pub points: Vec<[f32; 3]>,
+    pmap: HashMap<[i32; 3], u32>,
+    pub fvi: Vec<u32>,
+    pub st: Vec<[f32; 2]>,
+    stmap: HashMap<[i32; 2], u32>,
+    pub sti: Vec<u32>,
+    pub normals: Vec<[f32; 3]>,
+    nmap: HashMap<[i32; 3], u32>,
+    pub ni: Vec<u32>,
+    pub quads: usize,
+}
+
+const Q: f32 = 4096.0;
+
+impl MeshBuf {
+    pub fn add(&mut self, pos: [[f32; 3]; 4], uv: [[f32; 2]; 4], n: [f32; 3]) {
+        for i in 0..4 {
+            let p = pos[i];
+            let k = [(p[0] * Q).round() as i32, (p[1] * Q).round() as i32, (p[2] * Q).round() as i32];
+            let l = self.points.len() as u32;
+            let id = *self.pmap.entry(k).or_insert_with(|| l);
+            if id == l {
+                self.points.push(p);
+            }
+            self.fvi.push(id);
+            let t = uv[i];
+            let k = [(t[0] * Q).round() as i32, (t[1] * Q).round() as i32];
+            let l = self.st.len() as u32;
+            let id = *self.stmap.entry(k).or_insert_with(|| l);
+            if id == l {
+                self.st.push(t);
+            }
+            self.sti.push(id);
+        }
+        let k = [(n[0] * 1000.0).round() as i32, (n[1] * 1000.0).round() as i32, (n[2] * 1000.0).round() as i32];
+        let l = self.normals.len() as u32;
+        let id = *self.nmap.entry(k).or_insert_with(|| l);
+        if id == l {
+            self.normals.push(n);
+        }
+        self.ni.push(id);
+        self.quads += 1;
+    }
+
+    pub fn extent(&self) -> ([f32; 3], [f32; 3]) {
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for p in &self.points {
+            for i in 0..3 {
+                lo[i] = lo[i].min(p[i]);
+                hi[i] = hi[i].max(p[i]);
+            }
+        }
+        (lo, hi)
+    }
+}
+
+/// Block-coordinate clip box (inclusive), applied to x/z.
+#[derive(Clone, Copy, Debug)]
+pub struct Clip {
+    pub x1: i32,
+    pub z1: i32,
+    pub x2: i32,
+    pub z2: i32,
+}
+
+pub const FLUID_TOP: f32 = 14.0 / 16.0;
+
+pub fn mesh_chunk(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Option<Clip>, cave_cull: bool) -> BTreeMap<u32, MeshBuf> {
+    let mut out: BTreeMap<u32, MeshBuf> = BTreeMap::new();
+    let lcx = (cx - tile.cx0) as usize;
+    let lcz = (cz - tile.cz0) as usize;
+    let below = |c: Cell| -> (Option<&Baked>, bool) {
+        match c {
+            Cell::Below => (None, false),
+            Cell::Block(s, v) => (Some(&baked[s as usize]), v),
+        }
+    };
+    for ly in 0..tile.height {
+        let wy = tile.min_y + ly as i32;
+        for z in 0..16 {
+            let wz = cz * 16 + z as i32;
+            if let Some(c) = clip {
+                if wz < c.z1 || wz > c.z2 {
+                    continue;
+                }
+            }
+            for x in 0..16 {
+                let wx = cx * 16 + x as i32;
+                if let Some(c) = clip {
+                    if wx < c.x1 || wx > c.x2 {
+                        continue;
+                    }
+                }
+                let i = tile.idx(lcx * 16 + x, ly, lcz * 16 + z);
+                let s = tile.blocks[i];
+                if s == AIR {
+                    continue;
+                }
+                let b = &baked[s as usize];
+                if b.quads.is_empty() && b.fluid == Fluid::None {
+                    continue;
+                }
+                let own_vis = !cave_cull || tile.vis(i);
+                let ox = x as f32;
+                let oy = wy as f32;
+                let oz = z as f32;
+                for q in &b.quads {
+                    if let Some(d) = q.cull {
+                        let (dx, dy, dz) = d.offset();
+                        let (nb, nvis) = below(tile.cell(wx + dx, wy + dy, wz + dz));
+                        match nb {
+                            None => continue,
+                            Some(nb) => {
+                                if nb.full_opaque[d.opposite() as usize] {
+                                    continue;
+                                }
+                                if b.self_cull && nb.name_id == b.name_id && nb.full_geom[d.opposite() as usize] {
+                                    continue;
+                                }
+                                if cave_cull && !nvis {
+                                    continue;
+                                }
+                            }
+                        }
+                    } else if !own_vis {
+                        continue;
+                    }
+                    let mut pos = q.pos;
+                    for p in &mut pos {
+                        p[0] += ox;
+                        p[1] += oy;
+                        p[2] += oz;
+                    }
+                    out.entry(q.mat).or_default().add(pos, q.uv, q.normal);
+                }
+                if b.fluid != Fluid::None {
+                    let same = |c: Cell| matches!(c, Cell::Block(s, _) if baked[s as usize].fluid == b.fluid);
+                    let above_same = same(tile.cell(wx, wy + 1, wz));
+                    let h = if above_same { 16.0 } else { FLUID_TOP * 16.0 };
+                    for d in Dir::ALL {
+                        let (dx, dy, dz) = d.offset();
+                        let c = tile.cell(wx + dx, wy + dy, wz + dz);
+                        if same(c) {
+                            continue;
+                        }
+                        let (nb, nvis) = below(c);
+                        let Some(nb) = nb else { continue };
+                        if d == Dir::Up {
+                            if cave_cull && !(nvis || own_vis) {
+                                continue;
+                            }
+                        } else {
+                            if nb.full_opaque[d.opposite() as usize] {
+                                continue;
+                            }
+                            if cave_cull && !nvis {
+                                continue;
+                            }
+                        }
+                        let (f, t) = ([0.0, 0.0, 0.0], [16.0, h, 16.0]);
+                        let corners = face_corners(d, f, t);
+                        let uvr = default_uv(d, f, t);
+                        let uvl = [[uvr[0], uvr[1]], [uvr[0], uvr[3]], [uvr[2], uvr[3]], [uvr[2], uvr[1]]];
+                        let mut pos = [[0f32; 3]; 4];
+                        let mut st = [[0f32; 2]; 4];
+                        for k in 0..4 {
+                            pos[k] = [ox + corners[k][0] / 16.0, oy + corners[k][1] / 16.0, oz + corners[k][2] / 16.0];
+                            st[k] = [uvl[k][0] / 16.0, 1.0 - uvl[k][1] / 16.0];
+                        }
+                        out.entry(b.fluid_mat).or_default().add(pos, st, d.vec());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cube(opaque: bool, name_id: u32) -> Baked {
+        let mut quads = Vec::new();
+        for d in Dir::ALL {
+            let c = face_corners(d, [0.0; 3], [16.0; 3]);
+            let pos = c.map(|p| [p[0] / 16.0, p[1] / 16.0, p[2] / 16.0]);
+            quads.push(crate::model::Quad { pos, uv: [[0.0; 2]; 4], normal: d.vec(), mat: 1, cull: Some(d) });
+        }
+        Baked {
+            quads,
+            full_opaque: [opaque; 6],
+            full_geom: [true; 6],
+            opaque,
+            fluid: Fluid::None,
+            fluid_mat: 0,
+            self_cull: false,
+            name_id,
+            no_geometry: false,
+        }
+    }
+    fn air() -> Baked {
+        Baked { quads: vec![], full_opaque: [false; 6], full_geom: [false; 6], opaque: false, fluid: Fluid::None, fluid_mat: 0, self_cull: false, name_id: 0, no_geometry: false }
+    }
+
+    fn quads(m: &BTreeMap<u32, MeshBuf>) -> usize {
+        m.values().map(|b| b.quads).sum()
+    }
+
+    /// Two chunks side by side, a stone wall spanning the chunk border at x = 15|16.
+    #[test]
+    fn culling_across_chunk_border() {
+        let baked = vec![air(), cube(true, 1)];
+        let mut t = Tile::new(0, 0, 2, 1, 0, 16);
+        for (x, y, z) in [(15, 5, 5), (16, 5, 5)] {
+            let i = t.idx(x, y, z);
+            t.blocks[i] = 1;
+        }
+        t.mark_all_visible();
+        let a = mesh_chunk(&t, &baked, 0, 0, None, false);
+        let b = mesh_chunk(&t, &baked, 1, 0, None, false);
+        // Each block loses exactly the face shared across the border.
+        assert_eq!(quads(&a), 5);
+        assert_eq!(quads(&b), 5);
+        // The remaining east face of the left block is absent: no point at local x=16 on the left.
+        let left = &a[&1];
+        assert!(left.points.iter().all(|p| p[0] <= 16.0));
+        assert!(!left.normals.iter().any(|n| n[0] > 0.5), "east face at border must be culled");
+    }
+
+    /// Neighbour across a region border (chunk 31 -> 32) is handled the same way since the
+    /// tile spans both regions.
+    #[test]
+    fn culling_across_region_border() {
+        let baked = vec![air(), cube(true, 1)];
+        let mut t = Tile::new(31, 0, 2, 1, -64, 16);
+        let i = t.idx(15, 3, 0);
+        t.blocks[i] = 1;
+        let j = t.idx(16, 3, 0);
+        t.blocks[j] = 1;
+        t.mark_all_visible();
+        assert_eq!(quads(&mesh_chunk(&t, &baked, 31, 0, None, false)), 5);
+        assert_eq!(quads(&mesh_chunk(&t, &baked, 32, 0, None, false)), 5);
+    }
+
+    #[test]
+    fn transparent_neighbour_keeps_face() {
+        let baked = vec![air(), cube(true, 1), cube(false, 2)];
+        let mut t = Tile::new(0, 0, 1, 1, 0, 16);
+        let a = t.idx(4, 4, 4);
+        t.blocks[a] = 1;
+        let b = t.idx(5, 4, 4);
+        t.blocks[b] = 2; // leaves-like
+        t.mark_all_visible();
+        // stone: 6 faces (leaves don't hide it); leaves: 5 (west face hidden by stone).
+        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false)), 11);
+    }
+
+    #[test]
+    fn bottom_of_world_is_culled() {
+        let baked = vec![air(), cube(true, 1)];
+        let mut t = Tile::new(0, 0, 1, 1, -64, 16);
+        let i = t.idx(0, 0, 0);
+        t.blocks[i] = 1;
+        t.mark_all_visible();
+        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false)), 5);
+    }
+
+    #[test]
+    fn missing_neighbour_chunk_counts_as_air() {
+        let baked = vec![air(), cube(true, 1)];
+        // single chunk tile: block at x=15 has its east neighbour outside the tile.
+        let mut t = Tile::new(0, 0, 1, 1, 0, 16);
+        let i = t.idx(15, 2, 2);
+        t.blocks[i] = 1;
+        t.mark_all_visible();
+        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false)), 6);
+    }
+
+    /// A sealed air pocket inside solid stone produces no faces with cave culling.
+    #[test]
+    fn sealed_cave_is_culled() {
+        let baked = vec![air(), cube(true, 1)];
+        let mut t = Tile::new(0, 0, 3, 3, 0, 32);
+        // Fill y 0..20 with stone everywhere, carve a pocket in the middle chunk.
+        for y in 0..20 {
+            for z in 0..48 {
+                for x in 0..48 {
+                    let i = t.idx(x, y, z);
+                    t.blocks[i] = 1;
+                }
+            }
+        }
+        for (x, y, z) in [(24, 8, 24), (25, 8, 24), (24, 9, 24)] {
+            let i = t.idx(x, y, z);
+            t.blocks[i] = 0;
+        }
+        let opaque: Vec<bool> = baked.iter().map(|b| b.opaque).collect();
+        t.flood(&opaque, false);
+        let m = mesh_chunk(&t, &baked, 1, 1, None, true);
+        // Only the top surface of the middle chunk remains: 16*16 faces.
+        assert_eq!(quads(&m), 256);
+        // Without cave culling the pocket walls appear.
+        let m2 = mesh_chunk(&t, &baked, 1, 1, None, false);
+        assert!(quads(&m2) > 256);
+    }
+
+    #[test]
+    fn clip_restricts_blocks() {
+        let baked = vec![air(), cube(true, 1)];
+        let mut t = Tile::new(0, 0, 1, 1, 0, 16);
+        for x in 0..16 {
+            let i = t.idx(x, 0, 0);
+            t.blocks[i] = 1;
+        }
+        t.mark_all_visible();
+        let m = mesh_chunk(&t, &baked, 0, 0, Some(Clip { x1: 4, z1: 0, x2: 7, z2: 0 }), false);
+        let (lo, hi) = m[&1].extent();
+        assert_eq!((lo[0], hi[0]), (4.0, 8.0));
+    }
+}

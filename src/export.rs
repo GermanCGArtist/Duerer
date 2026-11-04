@@ -1,0 +1,352 @@
+//! Export pipeline: tiles (one per region) → load → bake states → flood → mesh → USDA.
+//!
+//! TODO(incremental): store per-chunk (LastUpdate, InhabitedTime, hash of block data) in a
+//!   manifest next to world.usda; on re-export skip chunks whose hash is unchanged and only
+//!   rewrite their layer + the region layer.
+
+use crate::anvil::{self, ChunkColumn, RegionFile};
+use crate::assets::Assets;
+use crate::mesh::{mesh_chunk, Clip, Tile};
+use crate::model::{Baked, Baker};
+use crate::registry::Registry;
+use crate::textures::Materials;
+use crate::usd;
+use crate::world;
+use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+pub struct Options {
+    pub world: PathBuf,
+    pub out: PathBuf,
+    pub resourcepacks: Vec<PathBuf>,
+    pub client_jar: Option<PathBuf>,
+    pub no_textures: bool,
+    pub region: Option<Clip>,
+    pub dimension: String,
+    pub cave_cull: bool,
+    pub seed_walls: bool,
+    pub texture_scale: u32,
+    pub command_line: String,
+}
+
+pub fn peak_rss_bytes() -> u64 {
+    unsafe {
+        let mut u: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut u);
+        if cfg!(target_os = "macos") {
+            u.ru_maxrss as u64
+        } else {
+            u.ru_maxrss as u64 * 1024
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+struct Timers {
+    load: f64,
+    bake: f64,
+    tile: f64,
+    flood: f64,
+    mesh_write: f64,
+}
+
+pub fn run(o: &Options) -> Result<serde_json::Value> {
+    let t0 = Instant::now();
+    let info = world::read_world_info(&o.world)?;
+    let rdir = world::region_dir(&o.world, &o.dimension)?;
+    println!(
+        "world: {} | version {} (DataVersion {}) | dimension {} | regions in {}",
+        info.level_name.as_deref().unwrap_or("?"),
+        info.version_name.as_deref().unwrap_or("?"),
+        info.data_version.map(|d| d.to_string()).unwrap_or("?".into()),
+        o.dimension,
+        rdir.display()
+    );
+
+    // ---- assets ----
+    let mut assets = Assets::empty();
+    let mut texture_note = String::new();
+    if !o.no_textures {
+        for p in &o.resourcepacks {
+            assets.push(p).with_context(|| format!("resource pack {}", p.display()))?;
+        }
+        let jar = o.client_jar.clone().or_else(|| info.version_name.as_deref().and_then(world::find_client_jar));
+        match jar {
+            Some(j) => assets.push(&j)?,
+            None => {
+                if !assets.is_empty() {
+                    texture_note = "WARNING: client jar not found; models/textures missing from the resource pack fall back to magenta".into();
+                }
+            }
+        }
+    }
+    if assets.is_empty() {
+        texture_note = "WARNING: NO ASSETS AVAILABLE (no client jar / resource pack). Falling back to FLAT COLOURS: every block is a plain cube with one colour per block type, no textures, no block models.".into();
+    }
+    if !texture_note.is_empty() {
+        println!("{texture_note}");
+    }
+    println!("asset sources: {:?}", assets.describe());
+
+    // ---- work list ----
+    let regions = world::list_regions(&rdir)?;
+    let region_set: BTreeSet<(i32, i32)> = regions.iter().map(|(x, z, _)| (*x, *z)).collect();
+    let mut by_region: BTreeMap<(i32, i32), Vec<(i32, i32)>> = BTreeMap::new();
+    match o.region {
+        Some(c) => {
+            for cz in c.z1.div_euclid(16)..=c.z2.div_euclid(16) {
+                for cx in c.x1.div_euclid(16)..=c.x2.div_euclid(16) {
+                    let r = (cx.div_euclid(32), cz.div_euclid(32));
+                    if region_set.contains(&r) {
+                        by_region.entry(r).or_default().push((cx, cz));
+                    }
+                }
+            }
+        }
+        None => {
+            for &(rx, rz) in &region_set {
+                let v = by_region.entry((rx, rz)).or_default();
+                for lz in 0..32 {
+                    for lx in 0..32 {
+                        v.push((rx * 32 + lx, rz * 32 + lz));
+                    }
+                }
+            }
+        }
+    }
+    if by_region.is_empty() {
+        bail!("nothing to export: no region files cover the requested area");
+    }
+
+    std::fs::create_dir_all(o.out.join("chunks"))?;
+    std::fs::create_dir_all(o.out.join("regions"))?;
+    std::fs::create_dir_all(o.out.join("textures"))?;
+
+    let reg = Registry::new();
+    let mut baker = Baker::new(&assets, Materials::new(o.out.clone(), o.texture_scale));
+    let mut baked: Vec<Baked> = Vec::new();
+    let mut tm = Timers::default();
+    let mut region_layers = Vec::new();
+    let (mut n_loaded, mut n_exported, mut n_empty, mut n_partial) = (0usize, 0usize, 0usize, 0usize);
+    let n_errors = AtomicUsize::new(0);
+    let (mut total_quads, mut total_bytes) = (0usize, 0u64);
+    let mut block_entities = 0usize;
+    let mut chunks_requested = 0usize;
+    let (mut ymin, mut ymax) = (i32::MAX, i32::MIN);
+
+    for ((rx, rz), chunks) in &by_region {
+        chunks_requested += chunks.len();
+        let cx0 = chunks.iter().map(|c| c.0).min().unwrap() - 1;
+        let cx1 = chunks.iter().map(|c| c.0).max().unwrap() + 1;
+        let cz0 = chunks.iter().map(|c| c.1).min().unwrap() - 1;
+        let cz1 = chunks.iter().map(|c| c.1).max().unwrap() + 1;
+
+        // ---- load (tile incl. halo) ----
+        let t = Instant::now();
+        let mut files: HashMap<(i32, i32), RegionFile> = HashMap::new();
+        for frz in cz0.div_euclid(32)..=cz1.div_euclid(32) {
+            for frx in cx0.div_euclid(32)..=cx1.div_euclid(32) {
+                if region_set.contains(&(frx, frz)) {
+                    let p = rdir.join(format!("r.{frx}.{frz}.mca"));
+                    files.insert((frx, frz), RegionFile::open(&p)?);
+                }
+            }
+        }
+        let coords: Vec<(i32, i32)> = (cz0..=cz1).flat_map(|z| (cx0..=cx1).map(move |x| (x, z))).collect();
+        let loaded: Vec<ChunkColumn> = coords
+            .par_iter()
+            .filter_map(|&(cx, cz)| {
+                let f = files.get(&(cx.div_euclid(32), cz.div_euclid(32)))?;
+                let (lx, lz) = (cx.rem_euclid(32) as usize, cz.rem_euclid(32) as usize);
+                if !f.has_chunk(lx, lz) {
+                    return None;
+                }
+                match anvil::load_chunk(f, lx, lz, &reg) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("chunk {cx},{cz}: {e:#}");
+                        n_errors.fetch_add(1, Ordering::Relaxed);
+                        None
+                    }
+                }
+            })
+            .collect();
+        drop(files);
+        let partial = loaded.iter().filter(|c| !c.is_full()).count();
+        let loaded: Vec<ChunkColumn> = loaded.into_iter().filter(|c| c.is_full()).collect();
+        tm.load += t.elapsed().as_secs_f64();
+        if loaded.is_empty() {
+            continue;
+        }
+        n_partial += partial;
+        n_loaded += loaded.len();
+
+        // ---- bake any new block states ----
+        let t = Instant::now();
+        let states = reg.snapshot();
+        for s in &states[baked.len()..] {
+            baked.push(baker.bake(s).with_context(|| format!("baking {}", s.key()))?);
+        }
+        tm.bake += t.elapsed().as_secs_f64();
+
+        // ---- dense tile ----
+        let t = Instant::now();
+        let smin = loaded.iter().filter_map(|c| c.sections.first().map(|s| s.0)).min().unwrap_or(0);
+        let smax = loaded.iter().filter_map(|c| c.sections.last().map(|s| s.0)).max().unwrap_or(0);
+        // One extra empty section on top so the sky is always above the highest block.
+        let (min_y, height) = (smin * 16, ((smax - smin + 2) * 16) as usize);
+        let mut tile = Tile::new(cx0, cz0, (cx1 - cx0 + 1) as usize, (cz1 - cz0 + 1) as usize, min_y, height);
+        for c in &loaded {
+            tile.insert(c);
+        }
+        tm.tile += t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        if o.cave_cull {
+            let opaque: Vec<bool> = baked.iter().map(|b| b.opaque).collect();
+            tile.flood(&opaque, o.seed_walls);
+        } else {
+            tile.mark_all_visible();
+        }
+        tm.flood += t.elapsed().as_secs_f64();
+
+        // ---- mesh + write ----
+        let t = Instant::now();
+        let wanted: BTreeSet<(i32, i32)> = chunks.iter().copied().collect();
+        let to_mesh: Vec<&ChunkColumn> = loaded.iter().filter(|c| wanted.contains(&(c.cx, c.cz))).collect();
+        block_entities += to_mesh.iter().map(|c| c.block_entities).sum::<usize>();
+        let mats_list = &baker.mats.list;
+        let out_dir = &o.out;
+        let clip = o.region;
+        let cave = o.cave_cull;
+        let results: Vec<Result<Option<(i32, i32, usize, u64, f32, f32)>>> = to_mesh
+            .par_iter()
+            .map(|c| {
+                let meshes = mesh_chunk(&tile, &baked, c.cx, c.cz, clip, cave);
+                let list: Vec<_> = meshes.iter().filter(|(_, m)| m.quads > 0).map(|(id, m)| (&mats_list[*id as usize], m)).collect();
+                if list.is_empty() {
+                    return Ok(None);
+                }
+                let mut sorted = list;
+                sorted.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+                let quads = sorted.iter().map(|(_, m)| m.quads).sum();
+                let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+                for (_, m) in &sorted {
+                    let (a, b) = m.extent();
+                    lo = lo.min(a[1]);
+                    hi = hi.max(b[1]);
+                }
+                let path = out_dir.join("chunks").join(format!("c.{}.{}.usda", c.cx, c.cz));
+                let bytes = usd::write_chunk_layer(&path, c.cx, c.cz, &sorted)?;
+                Ok(Some((c.cx, c.cz, quads, bytes, lo, hi)))
+            })
+            .collect();
+        let mut refs = Vec::new();
+        for r in results {
+            match r? {
+                None => n_empty += 1,
+                Some((cx, cz, q, b, lo, hi)) => {
+                    n_exported += 1;
+                    total_quads += q;
+                    total_bytes += b;
+                    ymin = ymin.min(lo.floor() as i32);
+                    ymax = ymax.max(hi.ceil() as i32);
+                    refs.push((cz, cx));
+                }
+            }
+        }
+        refs.sort();
+        tm.mesh_write += t.elapsed().as_secs_f64();
+        if !refs.is_empty() {
+            let refs: Vec<String> = refs.iter().map(|(cz, cx)| format!("../chunks/c.{cx}.{cz}.usda")).collect();
+            let name = format!("r.{rx}.{rz}.usda");
+            total_bytes += usd::write_ref_layer(&o.out.join("regions").join(&name), &refs, "")?;
+            region_layers.push(format!("./regions/{name}"));
+        }
+        println!(
+            "region {rx},{rz}: tile {}x{} chunks, {} loaded, {} layers written, {:.2}s total so far, peak RSS {} MB",
+            cx1 - cx0 + 1,
+            cz1 - cz0 + 1,
+            loaded.len(),
+            refs.len(),
+            t0.elapsed().as_secs_f64(),
+            peak_rss_bytes() / (1 << 20)
+        );
+    }
+
+    let mats = &baker.mats;
+    total_bytes += usd::write_materials(&o.out.join("materials.usda"), &mats.list)?;
+    let mut root_refs = vec!["./materials.usda".to_string()];
+    root_refs.extend(region_layers.iter().cloned());
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let custom = format!(
+        "    customLayerData = {{\n        string duerer_version = \"{}\"\n        string minecraft_version = \"{}\"\n        int data_version = {}\n        string dimension = \"{}\"\n        string world = \"{}\"\n        string command = \"{}\"\n    }}\n    doc = \"Exported by Duerer. Y-up, 1 unit = 1 block = 1 m, Minecraft world coordinates.\"\n",
+        env!("CARGO_PKG_VERSION"),
+        esc(info.version_name.as_deref().unwrap_or("")),
+        info.data_version.unwrap_or(0),
+        esc(&o.dimension),
+        esc(&o.world.display().to_string()),
+        esc(&o.command_line)
+    );
+    total_bytes += usd::write_ref_layer(&o.out.join("world.usda"), &root_refs, &custom)?;
+    let tex_bytes: u64 = std::fs::read_dir(o.out.join("textures"))?.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum();
+
+    let no_geom: BTreeSet<String> = reg.snapshot().iter().zip(&baked).filter(|(_, b)| b.no_geometry).map(|(s, _)| s.short_name().to_string()).collect();
+    let elapsed = t0.elapsed().as_secs_f64();
+    let threads = rayon::current_num_threads();
+    let stats = serde_json::json!({
+        "duerer_version": env!("CARGO_PKG_VERSION"),
+        "command": o.command_line,
+        "threads": threads,
+        "dimension": o.dimension,
+        "region_blocks": o.region.map(|c| vec![c.x1, c.z1, c.x2, c.z2]),
+        "chunks_requested": chunks_requested,
+        "chunks_loaded_incl_halo": n_loaded,
+        "chunks_skipped_not_full": n_partial,
+        "chunk_errors": n_errors.load(Ordering::Relaxed),
+        "chunks_exported": n_exported,
+        "chunks_empty": n_empty,
+        "quads": total_quads,
+        "block_states": baked.len(),
+        "materials": mats.list.len(),
+        "usda_bytes": total_bytes,
+        "texture_bytes": tex_bytes,
+        "y_range_emitted": [ymin, ymax],
+        "block_entities_skipped": block_entities,
+        "states_without_geometry": no_geom,
+        "missing_textures": mats.missing_textures,
+        "animated_textures_cropped_to_frame0": mats.animated_cropped.len(),
+        "asset_sources": assets.describe(),
+        "texture_note": texture_note,
+        "cave_cull": o.cave_cull,
+        "seconds": {
+            "total": elapsed,
+            "load": tm.load, "bake": tm.bake, "tile": tm.tile, "flood": tm.flood, "mesh_write": tm.mesh_write
+        },
+        "chunks_per_second": if elapsed > 0.0 { n_exported as f64 / elapsed } else { 0.0 },
+        "peak_rss_mb": peak_rss_bytes() as f64 / (1u64 << 20) as f64,
+    });
+    std::fs::write(o.out.join("export_stats.json"), serde_json::to_string_pretty(&stats)?)?;
+    println!(
+        "done: {} chunk layers, {} quads, {} materials, {:.1} MB USDA + {:.1} MB textures in {:.2}s ({:.1} chunks/s, {} threads), peak RSS {:.0} MB",
+        n_exported,
+        total_quads,
+        mats.list.len(),
+        total_bytes as f64 / 1e6,
+        tex_bytes as f64 / 1e6,
+        elapsed,
+        n_exported as f64 / elapsed.max(1e-9),
+        threads,
+        peak_rss_bytes() as f64 / (1u64 << 20) as f64
+    );
+    if !no_geom.is_empty() {
+        println!("skipped (no JSON geometry, mostly block entities – TODO): {}", no_geom.iter().cloned().collect::<Vec<_>>().join(", "));
+    }
+    if !mats.missing_textures.is_empty() {
+        println!("missing textures ({}): {:?}", mats.missing_textures.len(), mats.missing_textures);
+    }
+    Ok(stats)
+}

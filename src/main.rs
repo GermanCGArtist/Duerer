@@ -1,0 +1,114 @@
+//! Dürer – Minecraft Java (1.18+) → OpenUSD exporter.
+
+mod anvil;
+mod assets;
+mod export;
+mod mesh;
+mod model;
+mod nbt;
+mod registry;
+mod textures;
+mod usd;
+mod world;
+
+use anyhow::{bail, Result};
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "duerer", version, about = "Export Minecraft Java worlds (1.18+) to OpenUSD")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Export a world (or part of it) to a USD stage.
+    Export {
+        /// World folder (contains level.dat)
+        world: PathBuf,
+        /// Output folder (world.usda is written here)
+        #[arg(long)]
+        out: PathBuf,
+        /// Resource pack (zip or folder). Repeatable; first has highest priority.
+        #[arg(long = "resourcepack")]
+        resourcepacks: Vec<PathBuf>,
+        /// Block-coordinate box x1,z1,x2,z2 (inclusive). Example: --region=-256,-160,-193,-97
+        #[arg(long, allow_hyphen_values = true)]
+        region: Option<String>,
+        /// overworld | the_nether | the_end | namespace:id
+        #[arg(long, default_value = "overworld")]
+        dimension: String,
+        /// Worker threads (default: all cores)
+        #[arg(long)]
+        threads: Option<usize>,
+        /// Client jar for vanilla models/textures (default: auto-detect from world version)
+        #[arg(long)]
+        client_jar: Option<PathBuf>,
+        /// Ignore all assets and export flat-coloured cubes
+        #[arg(long)]
+        no_textures: bool,
+        /// Keep faces in caves that cannot be seen from the sky
+        #[arg(long)]
+        no_cave_cull: bool,
+        /// Do not treat the tile border as an opening when flood-filling caves (more aggressive culling)
+        #[arg(long)]
+        no_wall_seeds: bool,
+        /// Nearest-neighbour upscale factor for written textures (keeps pixels crisp in renderers that filter linearly)
+        #[arg(long, default_value_t = 1)]
+        texture_scale: u32,
+    },
+    /// Print world version, dimensions and region extents.
+    Info { world: PathBuf },
+}
+
+fn parse_clip(s: &str) -> Result<mesh::Clip> {
+    let v: Vec<i32> = s.split(',').map(|p| p.trim().parse::<i32>()).collect::<Result<_, _>>()?;
+    if v.len() != 4 {
+        bail!("--region needs x1,z1,x2,z2");
+    }
+    Ok(mesh::Clip { x1: v[0].min(v[2]), z1: v[1].min(v[3]), x2: v[0].max(v[2]), z2: v[1].max(v[3]) })
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Info { world } => {
+            let i = world::read_world_info(&world)?;
+            println!("level name:   {}", i.level_name.unwrap_or_default());
+            println!("version:      {}", i.version_name.clone().unwrap_or_default());
+            println!("data version: {}", i.data_version.unwrap_or(0));
+            for d in world::list_dimensions(&world) {
+                let dir = world::region_dir(&world, &d)?;
+                let r = world::list_regions(&dir)?;
+                let (x0, x1) = (r.iter().map(|r| r.0).min().unwrap_or(0), r.iter().map(|r| r.0).max().unwrap_or(0));
+                let (z0, z1) = (r.iter().map(|r| r.1).min().unwrap_or(0), r.iter().map(|r| r.1).max().unwrap_or(0));
+                println!("dimension {d}: {} regions, rx {x0}..{x1}, rz {z0}..{z1} ({})", r.len(), dir.display());
+            }
+            if let Some(v) = i.version_name {
+                println!("client jar:   {}", world::find_client_jar(&v).map(|p| p.display().to_string()).unwrap_or("not found".into()));
+            }
+        }
+        Cmd::Export { world, out, resourcepacks, region, dimension, threads, client_jar, no_textures, no_cave_cull, no_wall_seeds, texture_scale } => {
+            if let Some(n) = threads {
+                rayon::ThreadPoolBuilder::new().num_threads(n).build_global()?;
+            }
+            let opts = export::Options {
+                world,
+                out,
+                resourcepacks,
+                client_jar,
+                no_textures,
+                region: region.as_deref().map(parse_clip).transpose()?,
+                dimension,
+                cave_cull: !no_cave_cull,
+                seed_walls: !no_wall_seeds,
+                texture_scale,
+                command_line: std::env::args().collect::<Vec<_>>().join(" "),
+            };
+            export::run(&opts)?;
+        }
+    }
+    Ok(())
+}

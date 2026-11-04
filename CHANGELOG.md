@@ -1,0 +1,20 @@
+# Dürer changelog
+
+## v0.1.0 (2026-11-04)
+
+First iteration (M0 + M1, first look at M2).
+
+* Own NBT reader and Anvil region reader (zlib/gzip/none/LZ4, external `.mcc`), 1.18+ sections
+  with palette and packed block states, variable world height.
+* Supports the new 26.x world layout `dimensions/<ns>/<id>/region` and the classic layout.
+* Block models from the client jar or resource packs: blockstate variants and multipart, element
+  rotation, variant rotation, UV rotation, tint, overlay compositing (grass side).
+* Face culling against opaque neighbours across chunk and region borders (1-chunk halo), same-block
+  culling for glass-like blocks, cave culling via flood fill from the sky.
+* USDA output: root stage → region layers → chunk layers (references), one mesh per material
+  per chunk, UsdPreviewSurface materials (opaque / cutout / translucent / water / lava), textures
+  written next to the stage. Y-up, metersPerUnit 1.
+* Flat-colour fallback when no assets are available.
+* Tools: `run_test.sh`, `verify_usd.py` (usdchecker + bbox), `blender_render.py` (headless Cycles).
+* Tested on `bestes_proejct_02`: 4×4 chunks, 16×16 chunks across a region border, and a full
+  region (1024 chunks, 4.2 M faces, 1.2 s with 14 threads).
