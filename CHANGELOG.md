@@ -1,5 +1,15 @@
 # Dürer changelog
 
+## v0.1.1 (2026-11-04)
+
+* **Closed edges** (new default): `--region` exports are capped with cross-section side walls
+  and a floor; water gets side walls. The cave flood fill seeds at the export boundary, so caves
+  cut by a wall stay visible. `--open-edges` keeps the v0.1.0 behaviour.
+* **Water**: default opacity 0.6 → 0.85, roughness 0.05. Blender 5.x maps opacity to
+  transmission, and higher transmission rendered the water almost black. New `--water-opacity`.
+* Found: Blender 5.3's USD importer ignores MaterialX networks (only UsdPreviewSurface).
+* 3 new unit tests (closed edges, edge seeding, closed water). 25 tests total.
+
 ## v0.1.0 (2026-11-04)
 
 First iteration (M0 + M1, first look at M2).

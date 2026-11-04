@@ -96,9 +96,11 @@ impl Tile {
         Cell::Block(self.blocks[i], self.vis(i))
     }
 
-    /// Mark every non-opaque cell reachable from the sky (and, conservatively, from
-    /// the tile's outer walls, since caves may continue beyond the halo).
-    pub fn flood(&mut self, opaque: &[bool], seed_walls: bool) -> usize {
+    /// Mark every non-opaque cell reachable from the sky. Extra seeds:
+    /// * `seed_walls`: the tile's outer walls (conservative: caves may continue beyond the halo)
+    /// * `edge_seeds`: the boundary columns of the export box (closed-edge mode: the side caps are
+    ///   cross-sections, so caves cut by them are visible from outside)
+    pub fn flood(&mut self, opaque: &[bool], seed_walls: bool, edge_seeds: Option<Clip>) -> usize {
         let (dx, dz, h) = (self.dx, self.dz, self.height);
         let mut stack: Vec<u32> = Vec::new();
         // Column pass from the top.
@@ -119,8 +121,12 @@ impl Tile {
                 for x in 0..dx {
                     let i = self.idx(x, y, z);
                     if !self.vis(i) {
-                        let wall = x == 0 || z == 0 || x == dx - 1 || z == dz - 1;
-                        if seed_walls && wall && !opaque[self.blocks[i] as usize] {
+                        let wall = seed_walls && (x == 0 || z == 0 || x == dx - 1 || z == dz - 1);
+                        let edge = edge_seeds.is_some_and(|c| {
+                            let (wx, wz) = (self.cx0 * 16 + x as i32, self.cz0 * 16 + z as i32);
+                            wx >= c.x1 && wx <= c.x2 && wz >= c.z1 && wz <= c.z2 && (wx == c.x1 || wx == c.x2 || wz == c.z1 || wz == c.z2)
+                        });
+                        if (wall || edge) && !opaque[self.blocks[i] as usize] {
                             self.set_vis(i);
                             stack.push(i as u32);
                         }
@@ -234,8 +240,24 @@ pub struct Clip {
 
 pub const FLUID_TOP: f32 = 14.0 / 16.0;
 
-pub fn mesh_chunk(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Option<Clip>, cave_cull: bool) -> BTreeMap<u32, MeshBuf> {
+/// `closed`: treat everything outside the clip box and below the world as visible air, so the
+/// export gets solid side walls (cross-sections) and a bedrock floor instead of open cuts.
+#[allow(clippy::too_many_arguments)]
+pub fn mesh_chunk(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Option<Clip>, cave_cull: bool, closed: bool) -> BTreeMap<u32, MeshBuf> {
     let mut out: BTreeMap<u32, MeshBuf> = BTreeMap::new();
+    let cell = |x: i32, y: i32, z: i32| -> Cell {
+        if closed {
+            if y < tile.min_y {
+                return Cell::Block(AIR, true);
+            }
+            if let Some(c) = clip {
+                if x < c.x1 || x > c.x2 || z < c.z1 || z > c.z2 {
+                    return Cell::Block(AIR, true);
+                }
+            }
+        }
+        tile.cell(x, y, z)
+    };
     let lcx = (cx - tile.cx0) as usize;
     let lcz = (cz - tile.cz0) as usize;
     let below = |c: Cell| -> (Option<&Baked>, bool) {
@@ -276,7 +298,7 @@ pub fn mesh_chunk(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Option<C
                 for q in &b.quads {
                     if let Some(d) = q.cull {
                         let (dx, dy, dz) = d.offset();
-                        let (nb, nvis) = below(tile.cell(wx + dx, wy + dy, wz + dz));
+                        let (nb, nvis) = below(cell(wx + dx, wy + dy, wz + dz));
                         match nb {
                             None => continue,
                             Some(nb) => {
@@ -304,11 +326,11 @@ pub fn mesh_chunk(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Option<C
                 }
                 if b.fluid != Fluid::None {
                     let same = |c: Cell| matches!(c, Cell::Block(s, _) if baked[s as usize].fluid == b.fluid);
-                    let above_same = same(tile.cell(wx, wy + 1, wz));
+                    let above_same = same(cell(wx, wy + 1, wz));
                     let h = if above_same { 16.0 } else { FLUID_TOP * 16.0 };
                     for d in Dir::ALL {
                         let (dx, dy, dz) = d.offset();
-                        let c = tile.cell(wx + dx, wy + dy, wz + dz);
+                        let c = cell(wx + dx, wy + dy, wz + dz);
                         if same(c) {
                             continue;
                         }
@@ -386,8 +408,8 @@ mod tests {
             t.blocks[i] = 1;
         }
         t.mark_all_visible();
-        let a = mesh_chunk(&t, &baked, 0, 0, None, false);
-        let b = mesh_chunk(&t, &baked, 1, 0, None, false);
+        let a = mesh_chunk(&t, &baked, 0, 0, None, false, false);
+        let b = mesh_chunk(&t, &baked, 1, 0, None, false, false);
         // Each block loses exactly the face shared across the border.
         assert_eq!(quads(&a), 5);
         assert_eq!(quads(&b), 5);
@@ -408,8 +430,8 @@ mod tests {
         let j = t.idx(16, 3, 0);
         t.blocks[j] = 1;
         t.mark_all_visible();
-        assert_eq!(quads(&mesh_chunk(&t, &baked, 31, 0, None, false)), 5);
-        assert_eq!(quads(&mesh_chunk(&t, &baked, 32, 0, None, false)), 5);
+        assert_eq!(quads(&mesh_chunk(&t, &baked, 31, 0, None, false, false)), 5);
+        assert_eq!(quads(&mesh_chunk(&t, &baked, 32, 0, None, false, false)), 5);
     }
 
     #[test]
@@ -422,7 +444,7 @@ mod tests {
         t.blocks[b] = 2; // leaves-like
         t.mark_all_visible();
         // stone: 6 faces (leaves don't hide it); leaves: 5 (west face hidden by stone).
-        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false)), 11);
+        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false, false)), 11);
     }
 
     #[test]
@@ -432,7 +454,7 @@ mod tests {
         let i = t.idx(0, 0, 0);
         t.blocks[i] = 1;
         t.mark_all_visible();
-        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false)), 5);
+        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false, false)), 5);
     }
 
     #[test]
@@ -443,7 +465,7 @@ mod tests {
         let i = t.idx(15, 2, 2);
         t.blocks[i] = 1;
         t.mark_all_visible();
-        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false)), 6);
+        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false, false)), 6);
     }
 
     /// A sealed air pocket inside solid stone produces no faces with cave culling.
@@ -465,12 +487,12 @@ mod tests {
             t.blocks[i] = 0;
         }
         let opaque: Vec<bool> = baked.iter().map(|b| b.opaque).collect();
-        t.flood(&opaque, false);
-        let m = mesh_chunk(&t, &baked, 1, 1, None, true);
+        t.flood(&opaque, false, None);
+        let m = mesh_chunk(&t, &baked, 1, 1, None, true, false);
         // Only the top surface of the middle chunk remains: 16*16 faces.
         assert_eq!(quads(&m), 256);
         // Without cave culling the pocket walls appear.
-        let m2 = mesh_chunk(&t, &baked, 1, 1, None, false);
+        let m2 = mesh_chunk(&t, &baked, 1, 1, None, false, false);
         assert!(quads(&m2) > 256);
     }
 
@@ -483,8 +505,85 @@ mod tests {
             t.blocks[i] = 1;
         }
         t.mark_all_visible();
-        let m = mesh_chunk(&t, &baked, 0, 0, Some(Clip { x1: 4, z1: 0, x2: 7, z2: 0 }), false);
+        let m = mesh_chunk(&t, &baked, 0, 0, Some(Clip { x1: 4, z1: 0, x2: 7, z2: 0 }), false, false);
         let (lo, hi) = m[&1].extent();
         assert_eq!((lo[0], hi[0]), (4.0, 8.0));
+    }
+
+    /// Closed edges: a 4-wide stone slab clipped from a larger solid area gets side walls
+    /// (cross-section) and a floor; open mode leaves only the top.
+    #[test]
+    fn closed_edges_cap_the_cut() {
+        let baked = vec![air(), cube(true, 1)];
+        let mut t = Tile::new(0, 0, 1, 1, 0, 16);
+        for y in 0..4 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    let i = t.idx(x, y, z);
+                    t.blocks[i] = 1;
+                }
+            }
+        }
+        let opaque: Vec<bool> = baked.iter().map(|b| b.opaque).collect();
+        let clip = Clip { x1: 4, z1: 4, x2: 7, z2: 7 };
+        t.flood(&opaque, false, Some(clip));
+        let open = mesh_chunk(&t, &baked, 0, 0, Some(clip), true, false);
+        assert_eq!(quads(&open), 16); // top only
+        let closed = mesh_chunk(&t, &baked, 0, 0, Some(clip), true, true);
+        // top 16 + bottom 16 + 4 sides * 4 wide * 4 high
+        assert_eq!(quads(&closed), 16 + 16 + 64);
+        let (lo, hi) = closed[&1].extent();
+        assert_eq!((lo[0], hi[0], lo[2], hi[2]), (4.0, 8.0, 4.0, 8.0));
+    }
+
+    /// A sealed cave that touches the export edge becomes visible through the closed side
+    /// wall, so its faces must be kept; one that doesn't touch it stays culled.
+    #[test]
+    fn edge_seeds_keep_caves_cut_by_the_edge() {
+        let baked = vec![air(), cube(true, 1)];
+        let mut t = Tile::new(0, 0, 1, 1, 0, 16);
+        for y in 0..10 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    let i = t.idx(x, y, z);
+                    t.blocks[i] = 1;
+                }
+            }
+        }
+        let i = t.idx(2, 5, 5);
+        t.blocks[i] = 0; // pocket on the clip edge x=2
+        let j = t.idx(8, 5, 8);
+        t.blocks[j] = 0; // pocket in the interior
+        let opaque: Vec<bool> = baked.iter().map(|b| b.opaque).collect();
+        let clip = Clip { x1: 2, z1: 2, x2: 13, z2: 13 };
+        t.flood(&opaque, false, Some(clip));
+        let i = t.idx(2, 5, 5);
+        let j = t.idx(8, 5, 8);
+        assert!(t.vis(i));
+        assert!(!t.vis(j));
+    }
+
+    #[test]
+    fn closed_water_gets_side_walls() {
+        let mut water = air();
+        water.fluid = Fluid::Water;
+        water.fluid_mat = 7;
+        water.name_id = 9;
+        let baked = vec![air(), cube(true, 1), water];
+        let mut t = Tile::new(0, 0, 1, 1, 0, 16);
+        for z in 0..16 {
+            for x in 0..16 {
+                let i = t.idx(x, 0, z);
+                t.blocks[i] = 1;
+                let i = t.idx(x, 1, z);
+                t.blocks[i] = 2;
+            }
+        }
+        t.mark_all_visible();
+        let clip = Clip { x1: 4, z1: 4, x2: 7, z2: 7 };
+        let open = mesh_chunk(&t, &baked, 0, 0, Some(clip), false, false);
+        assert_eq!(open[&7].quads, 16); // water top only
+        let closed = mesh_chunk(&t, &baked, 0, 0, Some(clip), false, true);
+        assert_eq!(closed[&7].quads, 16 + 16); // top + 4 sides * 4
     }
 }

@@ -1,4 +1,6 @@
-# Dürer v0.1.0 – Notes
+# Dürer v0.1.1 – Notes
+
+(v0.1.0 notes carried over; v0.1.1 additions at the end.)
 
 ## Example world: `exampleworld/bestes_proejct_02` (read-only)
 
@@ -105,3 +107,37 @@ USDC and greedy meshing are needed first.
 
 1-thread and 14-thread outputs are byte-identical. Validation: 0 errors and 0 warnings (UsdValidation,
 28 validators); the native `~/USD/bin/usdchecker` also reports Success.
+
+## v0.1.1 additions (2026-11-04)
+
+### Closed edges
+* With `--region`, neighbours outside the box and cells below the world count as visible air,
+  so the export gets cross-section side walls and a floor. Water bodies get side walls too, so
+  sky light no longer leaks under the water at the edges.
+* Cave flood fill in closed mode seeds the **boundary columns of the export box**, not the
+  tile walls. Every path from the interior to the halo crosses the box boundary, so caves that
+  are cut by a wall (and therefore visible) are kept and fully sealed ones are still culled.
+* Cost: 16×16 test 583k → 756k faces (+30%); full region 4.25 M → 4.77 M (+12%).
+
+### Water in Blender
+Tested on Blender 5.3.0 with a small stage:
+* The USD importer **ignores `outputs:mtlx:surface`** (MaterialX) and uses UsdPreviewSurface,
+  with both `mtl_purpose` settings. A MaterialX network would currently do nothing for Blender.
+* `inputs:opacity` becomes **Transmission Weight = 1 − opacity** (not Alpha). `inputs:ior` is read.
+* Rendered variants on the 16×16 ocean area (in
+  `export/v0.1.1_20261104-0958_16x16-closed-oldwater/water_test_*`): opacity 0.15 / 0.35 / 0.6
+  get darker as transmission rises (Cycles doesn't bring refracted sunlight to the seabed
+  without caustics, so you look at an unlit floor). 0.85 and 1.0 look like the in-game water;
+  0.85 keeps a hint of transmission → new default, configurable with `--water-opacity`.
+
+### Test results v0.1.1 (closed edges, water 0.85)
+
+| Run | Chunks | Faces | USDA | Time | Chunks/s | Peak RSS |
+|---|---|---|---|---|---|---|
+| 4×4 near spawn | 16 | – | 7.5 MB | 0.12 s | 139 | 63 MB |
+| 16×16 across rx −1/0 border | 256 | 755 859 | 48 MB | 0.25 s | 1007 | 97 MB |
+| region r.-1.-1, 14 threads | 1024 | 4 774 817 | 297 MB | 1.08 s | 949 | 475 MB |
+| region r.-1.-1, 1 thread | 1024 | 4 774 817 | 297 MB | 4.39 s | 233 | 451 MB |
+
+All runs: UsdValidation 0 errors / 0 warnings, bbox match (region: 0.058 torch overhang),
+1- and 14-thread outputs byte-identical, Blender import polygon count = USD face count.

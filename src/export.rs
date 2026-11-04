@@ -29,6 +29,9 @@ pub struct Options {
     pub dimension: String,
     pub cave_cull: bool,
     pub seed_walls: bool,
+    /// Cap the export box with side walls and a floor (only with --region).
+    pub closed_edges: bool,
+    pub water_opacity: f32,
     pub texture_scale: u32,
     pub command_line: String,
 }
@@ -207,7 +210,10 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         let t = Instant::now();
         if o.cave_cull {
             let opaque: Vec<bool> = baked.iter().map(|b| b.opaque).collect();
-            tile.flood(&opaque, o.seed_walls);
+            let closed = o.closed_edges && o.region.is_some();
+            // With closed edges the export boundary is a visible cross-section: seed there.
+            // Otherwise keep the conservative tile-wall seeding.
+            tile.flood(&opaque, o.seed_walls && !closed, if closed { o.region } else { None });
         } else {
             tile.mark_all_visible();
         }
@@ -222,10 +228,11 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         let out_dir = &o.out;
         let clip = o.region;
         let cave = o.cave_cull;
+        let closed = o.closed_edges;
         let results: Vec<Result<Option<(i32, i32, usize, u64, f32, f32)>>> = to_mesh
             .par_iter()
             .map(|c| {
-                let meshes = mesh_chunk(&tile, &baked, c.cx, c.cz, clip, cave);
+                let meshes = mesh_chunk(&tile, &baked, c.cx, c.cz, clip, cave, closed);
                 let list: Vec<_> = meshes.iter().filter(|(_, m)| m.quads > 0).map(|(id, m)| (&mats_list[*id as usize], m)).collect();
                 if list.is_empty() {
                     return Ok(None);
@@ -278,7 +285,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
     }
 
     let mats = &baker.mats;
-    total_bytes += usd::write_materials(&o.out.join("materials.usda"), &mats.list)?;
+    total_bytes += usd::write_materials(&o.out.join("materials.usda"), &mats.list, o.water_opacity)?;
     let mut root_refs = vec!["./materials.usda".to_string()];
     root_refs.extend(region_layers.iter().cloned());
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
@@ -322,6 +329,8 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         "asset_sources": assets.describe(),
         "texture_note": texture_note,
         "cave_cull": o.cave_cull,
+        "closed_edges": o.closed_edges,
+        "water_opacity": o.water_opacity,
         "seconds": {
             "total": elapsed,
             "load": tm.load, "bake": tm.bake, "tile": tm.tile, "flood": tm.flood, "mesh_write": tm.mesh_write

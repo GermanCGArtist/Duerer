@@ -151,7 +151,9 @@ pub fn write_ref_layer(path: &Path, refs: &[String], custom: &str) -> Result<u64
     Ok(s.len() as u64)
 }
 
-pub fn write_materials(path: &Path, mats: &[Material]) -> Result<u64> {
+/// `water_opacity`: Blender 5.x maps UsdPreviewSurface opacity to Transmission (1 - opacity);
+/// Storm/Karma treat it as alpha. 0.85 reads as bright in-game-like water in Cycles (see NOTES).
+pub fn write_materials(path: &Path, mats: &[Material], water_opacity: f32) -> Result<u64> {
     let mut s = String::new();
     header(&mut s, "");
     s.push_str("def Xform \"World\"\n{\n    def Scope \"Materials\"\n    {\n");
@@ -182,7 +184,7 @@ pub fn write_materials(path: &Path, mats: &[Material]) -> Result<u64> {
                 let _ = writeln!(s, "                float inputs:opacity.connect = <{base}/Texture.outputs:a>");
             }
             (MatKind::Water, _) => {
-                s.push_str("                float inputs:opacity = 0.6\n");
+                let _ = writeln!(s, "                float inputs:opacity = {water_opacity}");
             }
             (MatKind::Lava, Some(_)) => {
                 let _ = writeln!(s, "                color3f inputs:emissiveColor.connect = <{base}/Texture.outputs:rgb>");

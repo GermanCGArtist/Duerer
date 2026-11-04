@@ -1,4 +1,4 @@
-# Dürer v0.1.0
+# Dürer v0.1.1
 
 Fast, multithreaded CLI that exports Minecraft Java worlds (1.18+, tested with 26.1.2 /
 DataVersion 4790) to OpenUSD (USDA) for Blender (Cycles).
@@ -8,10 +8,10 @@ DataVersion 4790) to OpenUSD (USDA) for Blender (Cycles).
 Requires Rust (tested with cargo 1.99.1).
 
 ```bash
-cd Versions/v0.1.0
+cd Versions/v0.1.1
 cargo build --release
 cp target/release/duerer bin/
-cargo test --release          # 22 tests; real-world tests skip if the example world / client jar are absent
+cargo test --release          # 25 tests; real-world tests skip if the example world / client jar are absent
 ```
 
 `bin/duerer` is the built binary of this version (macOS arm64). You can delete `target/` to
@@ -24,7 +24,7 @@ duerer info <world-dir>
 duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x1,z1,x2,z2]
               [--dimension overworld|the_nether|the_end|ns:id] [--threads N]
               [--client-jar <jar>] [--no-textures] [--no-cave-cull] [--no-wall-seeds]
-              [--texture-scale N]
+              [--open-edges] [--water-opacity F] [--texture-scale N]
 ```
 
 * `--region` is a **block** box (inclusive) in x/z. Use `=` for negative values:
@@ -34,6 +34,13 @@ duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x
   auto-detected from the world version (`~/Library/Application Support/minecraft/versions/<v>/<v>.jar`,
   `~/.minecraft`, `%APPDATA%/.minecraft`). If none is found, Dürer prints a clear
   `WARNING: NO ASSETS AVAILABLE … FLAT COLOURS` and exports one-colour cubes.
+* **Closed edges (default since v0.1.1):** a `--region` export is capped with side walls that
+  show the real cross-section (stone, ores, caves, water), plus a floor under bedrock. Caves cut
+  by the walls are kept; sealed caves are still removed. `--open-edges` restores the open
+  cut of v0.1.0, which has fewer faces but you can see into the terrain from the side.
+* `--water-opacity` (default 0.85): Blender 5.x imports UsdPreviewSurface `opacity` as
+  Transmission = 1 − opacity. Lower values make water *darker* in Cycles (refracted sunlight
+  doesn't reach the seabed without caustics). usdview/Storm and Karma treat opacity as alpha.
 * `--texture-scale 8` writes nearest-neighbour upscaled PNGs, so renderers that filter linearly
   stay crisp. Alternatively set Image Texture interpolation to *Closest* in Blender
   (`tools/blender_render.py` does that).
