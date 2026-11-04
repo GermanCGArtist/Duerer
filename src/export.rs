@@ -33,6 +33,7 @@ pub struct Options {
     pub closed_edges: bool,
     pub water_opacity: f32,
     pub format: usd::LayerFormat,
+    pub greedy: bool,
     pub texture_scale: u32,
     pub command_line: String,
 }
@@ -231,10 +232,11 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         let cave = o.cave_cull;
         let closed = o.closed_edges;
         let fmt = o.format;
+        let greedy = o.greedy;
         let results: Vec<Result<Option<(i32, i32, usize, u64, f32, f32)>>> = to_mesh
             .par_iter()
             .map(|c| {
-                let meshes = mesh_chunk(&tile, &baked, c.cx, c.cz, clip, cave, closed);
+                let meshes = mesh_chunk(&tile, &baked, c.cx, c.cz, clip, cave, closed, greedy);
                 let list: Vec<_> = meshes.iter().filter(|(_, m)| m.quads > 0).map(|(id, m)| (&mats_list[*id as usize], m)).collect();
                 if list.is_empty() {
                     return Ok(None);
@@ -334,6 +336,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         "closed_edges": o.closed_edges,
         "water_opacity": o.water_opacity,
         "chunk_format": o.format.ext(),
+        "greedy": o.greedy,
         "seconds": {
             "total": elapsed,
             "load": tm.load, "bake": tm.bake, "tile": tm.tile, "flood": tm.flood, "mesh_write": tm.mesh_write

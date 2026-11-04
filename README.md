@@ -1,4 +1,4 @@
-# Dürer v0.1.2
+# Dürer v0.1.3
 
 Fast, multithreaded CLI that exports Minecraft Java worlds (1.18+, tested with 26.1.2 /
 DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) for Blender (Cycles).
@@ -8,10 +8,10 @@ DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) f
 Requires Rust ≥ 1.96 (openusd's MSRV; tested with cargo 1.99.1).
 
 ```bash
-cd Versions/v0.1.2
+cd Versions/v0.1.3
 cargo build --release
 cp target/release/duerer bin/
-cargo test --release          # 25 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
+cargo test --release          # 29 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
 ```
 
 `bin/duerer` is the built binary of this version (macOS arm64). You can delete `target/` to
@@ -24,12 +24,12 @@ duerer info <world-dir>
 duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x1,z1,x2,z2]
               [--dimension overworld|the_nether|the_end|ns:id] [--threads N]
               [--client-jar <jar>] [--no-textures] [--no-cave-cull] [--no-wall-seeds]
-              [--open-edges] [--water-opacity F] [--format usdc|usda] [--texture-scale N]
+              [--open-edges] [--water-opacity F] [--format usdc|usda] [--no-greedy] [--texture-scale N]
 ```
 
 * `--region` is a **block** box (inclusive) in x/z. Use `=` for negative values:
   `--region=-256,-160,-193,-97`. Without it, the whole dimension is exported (mind disk space,
-  roughly 100 MB of USDC per dense region (300 MB as USDA)).
+  roughly 70 MB of USDC per dense region).
 * Textures and block models come from the resource packs (first wins) and the vanilla client jar,
   auto-detected from the world version (`~/Library/Application Support/minecraft/versions/<v>/<v>.jar`,
   `~/.minecraft`, `%APPDATA%/.minecraft`). If none is found, Dürer prints a clear
@@ -46,6 +46,11 @@ duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x
   crate version 0.12.0, which reads fine in usd-core 26.08 and Blender 5.3. `--format usda`
   writes text chunk layers (handy for diffing and debugging). Root, region and material layers
   stay USDA in both modes, since they are tiny and nice to read.
+* **Greedy meshing (default since v0.1.3):** adjacent coplanar full block faces with the same
+  material and UV orientation are merged into rectangles (within a chunk). Textures tile via UVs
+  beyond 0..1 (`wrap = repeat`), so each block shows exactly the texels it had before. This gives
+  2.4–3.2× fewer faces. Plants, partial faces (slab sides, water sides) and tilted faces stay per
+  block. `--no-greedy` writes one quad per block face.
 * `--texture-scale 8` writes nearest-neighbour upscaled PNGs, so renderers that filter linearly
   stay crisp. Alternatively set Image Texture interpolation to *Closest* in Blender
   (`tools/blender_render.py` does that).
@@ -80,6 +85,8 @@ Blender loads everything anyway. Payloads are a one-line change later.
   `<project>/.venv-usd` (`pip install usd-core`).
 * `tools/compare_stages.py <a/world.usda> <b/world.usda>`: value-by-value comparison of two
   composed stages (prims, types, all attribute values, relationship targets).
+* `tools/compare_area.py <a/world.usda> <b/world.usda>`: total surface area per (material,
+  face direction). Greedy and non-greedy exports of the same area must match exactly.
 * `tools/blender_render.py`: headless Blender import plus Cycles renders (oblique + top-down):
   `"/Applications/Blender 5.app/Contents/MacOS/Blender" -b --factory-startup -P tools/blender_render.py -- <world.usda> <out-dir> [samples] [res]`
 
@@ -95,5 +102,5 @@ Blender loads everything anyway. Payloads are a one-line change later.
   (sealed caves) are removed by a flood fill.
 
 Not yet: block entities (chests, signs, beds, banners, heads, …), biome tints, uvlock,
-random variants, animated textures, entities, MaterialX, LOD, instancing, incremental export.
+random variants, animated textures, entities, MaterialX (Blender 5.3 ignores it anyway), LOD, instancing, incremental export.
 These are marked as `TODO(...)` in the code.

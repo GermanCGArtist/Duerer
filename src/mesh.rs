@@ -243,8 +243,9 @@ pub const FLUID_TOP: f32 = 14.0 / 16.0;
 /// `closed`: treat everything outside the clip box and below the world as visible air, so the
 /// export gets solid side walls (cross-sections) and a bedrock floor instead of open cuts.
 #[allow(clippy::too_many_arguments)]
-pub fn mesh_chunk(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Option<Clip>, cave_cull: bool, closed: bool) -> BTreeMap<u32, MeshBuf> {
+pub fn mesh_chunk(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Option<Clip>, cave_cull: bool, closed: bool, greedy: bool) -> BTreeMap<u32, MeshBuf> {
     let mut out: BTreeMap<u32, MeshBuf> = BTreeMap::new();
+    let mut gm = crate::greedy::Greedy::default();
     let cell = |x: i32, y: i32, z: i32| -> Cell {
         if closed {
             if y < tile.min_y {
@@ -316,6 +317,12 @@ pub fn mesh_chunk(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Option<C
                     } else if !own_vis {
                         continue;
                     }
+                    if greedy {
+                        if let Some(mi) = q.merge {
+                            gm.push(q.mat, mi, [x as i32, wy, z as i32]);
+                            continue;
+                        }
+                    }
                     let mut pos = q.pos;
                     for p in &mut pos {
                         p[0] += ox;
@@ -358,12 +365,20 @@ pub fn mesh_chunk(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Option<C
                             pos[k] = [ox + corners[k][0] / 16.0, oy + corners[k][1] / 16.0, oz + corners[k][2] / 16.0];
                             st[k] = [uvl[k][0] / 16.0, 1.0 - uvl[k][1] / 16.0];
                         }
+                        if greedy {
+                            let local: [[f32; 3]; 4] = std::array::from_fn(|k| corners[k].map(|v| v / 16.0));
+                            if let Some(mi) = crate::greedy::merge_info(&local, &st, d.vec()) {
+                                gm.push(b.fluid_mat, mi, [x as i32, wy, z as i32]);
+                                continue;
+                            }
+                        }
                         out.entry(b.fluid_mat).or_default().add(pos, st, d.vec());
                     }
                 }
             }
         }
     }
+    gm.flush(&mut out);
     out
 }
 
@@ -376,7 +391,9 @@ mod tests {
         for d in Dir::ALL {
             let c = face_corners(d, [0.0; 3], [16.0; 3]);
             let pos = c.map(|p| [p[0] / 16.0, p[1] / 16.0, p[2] / 16.0]);
-            quads.push(crate::model::Quad { pos, uv: [[0.0; 2]; 4], normal: d.vec(), mat: 1, cull: Some(d) });
+            let uv = [[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]];
+            let merge = crate::greedy::merge_info(&pos, &uv, d.vec());
+            quads.push(crate::model::Quad { pos, uv, normal: d.vec(), mat: 1, cull: Some(d), merge });
         }
         Baked {
             quads,
@@ -408,8 +425,8 @@ mod tests {
             t.blocks[i] = 1;
         }
         t.mark_all_visible();
-        let a = mesh_chunk(&t, &baked, 0, 0, None, false, false);
-        let b = mesh_chunk(&t, &baked, 1, 0, None, false, false);
+        let a = mesh_chunk(&t, &baked, 0, 0, None, false, false, false);
+        let b = mesh_chunk(&t, &baked, 1, 0, None, false, false, false);
         // Each block loses exactly the face shared across the border.
         assert_eq!(quads(&a), 5);
         assert_eq!(quads(&b), 5);
@@ -430,8 +447,8 @@ mod tests {
         let j = t.idx(16, 3, 0);
         t.blocks[j] = 1;
         t.mark_all_visible();
-        assert_eq!(quads(&mesh_chunk(&t, &baked, 31, 0, None, false, false)), 5);
-        assert_eq!(quads(&mesh_chunk(&t, &baked, 32, 0, None, false, false)), 5);
+        assert_eq!(quads(&mesh_chunk(&t, &baked, 31, 0, None, false, false, false)), 5);
+        assert_eq!(quads(&mesh_chunk(&t, &baked, 32, 0, None, false, false, false)), 5);
     }
 
     #[test]
@@ -444,7 +461,7 @@ mod tests {
         t.blocks[b] = 2; // leaves-like
         t.mark_all_visible();
         // stone: 6 faces (leaves don't hide it); leaves: 5 (west face hidden by stone).
-        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false, false)), 11);
+        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false, false, false)), 11);
     }
 
     #[test]
@@ -454,7 +471,7 @@ mod tests {
         let i = t.idx(0, 0, 0);
         t.blocks[i] = 1;
         t.mark_all_visible();
-        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false, false)), 5);
+        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false, false, false)), 5);
     }
 
     #[test]
@@ -465,7 +482,7 @@ mod tests {
         let i = t.idx(15, 2, 2);
         t.blocks[i] = 1;
         t.mark_all_visible();
-        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false, false)), 6);
+        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false, false, false)), 6);
     }
 
     /// A sealed air pocket inside solid stone produces no faces with cave culling.
@@ -488,11 +505,11 @@ mod tests {
         }
         let opaque: Vec<bool> = baked.iter().map(|b| b.opaque).collect();
         t.flood(&opaque, false, None);
-        let m = mesh_chunk(&t, &baked, 1, 1, None, true, false);
+        let m = mesh_chunk(&t, &baked, 1, 1, None, true, false, false);
         // Only the top surface of the middle chunk remains: 16*16 faces.
         assert_eq!(quads(&m), 256);
         // Without cave culling the pocket walls appear.
-        let m2 = mesh_chunk(&t, &baked, 1, 1, None, false, false);
+        let m2 = mesh_chunk(&t, &baked, 1, 1, None, false, false, false);
         assert!(quads(&m2) > 256);
     }
 
@@ -505,7 +522,7 @@ mod tests {
             t.blocks[i] = 1;
         }
         t.mark_all_visible();
-        let m = mesh_chunk(&t, &baked, 0, 0, Some(Clip { x1: 4, z1: 0, x2: 7, z2: 0 }), false, false);
+        let m = mesh_chunk(&t, &baked, 0, 0, Some(Clip { x1: 4, z1: 0, x2: 7, z2: 0 }), false, false, false);
         let (lo, hi) = m[&1].extent();
         assert_eq!((lo[0], hi[0]), (4.0, 8.0));
     }
@@ -527,9 +544,9 @@ mod tests {
         let opaque: Vec<bool> = baked.iter().map(|b| b.opaque).collect();
         let clip = Clip { x1: 4, z1: 4, x2: 7, z2: 7 };
         t.flood(&opaque, false, Some(clip));
-        let open = mesh_chunk(&t, &baked, 0, 0, Some(clip), true, false);
+        let open = mesh_chunk(&t, &baked, 0, 0, Some(clip), true, false, false);
         assert_eq!(quads(&open), 16); // top only
-        let closed = mesh_chunk(&t, &baked, 0, 0, Some(clip), true, true);
+        let closed = mesh_chunk(&t, &baked, 0, 0, Some(clip), true, true, false);
         // top 16 + bottom 16 + 4 sides * 4 wide * 4 high
         assert_eq!(quads(&closed), 16 + 16 + 64);
         let (lo, hi) = closed[&1].extent();
@@ -581,9 +598,28 @@ mod tests {
         }
         t.mark_all_visible();
         let clip = Clip { x1: 4, z1: 4, x2: 7, z2: 7 };
-        let open = mesh_chunk(&t, &baked, 0, 0, Some(clip), false, false);
+        let open = mesh_chunk(&t, &baked, 0, 0, Some(clip), false, false, false);
         assert_eq!(open[&7].quads, 16); // water top only
-        let closed = mesh_chunk(&t, &baked, 0, 0, Some(clip), false, true);
+        let closed = mesh_chunk(&t, &baked, 0, 0, Some(clip), false, true, false);
         assert_eq!(closed[&7].quads, 16 + 16); // top + 4 sides * 4
+    }
+
+    #[test]
+    fn greedy_floor_becomes_six_quads() {
+        let baked = vec![air(), cube(true, 1)];
+        let mut t = Tile::new(0, 0, 1, 1, 0, 16);
+        for z in 0..16 {
+            for x in 0..16 {
+                let i = t.idx(x, 5, z);
+                t.blocks[i] = 1;
+            }
+        }
+        t.mark_all_visible();
+        let plain = mesh_chunk(&t, &baked, 0, 0, None, false, false, false);
+        assert_eq!(quads(&plain), 256 * 2 + 64);
+        let g = mesh_chunk(&t, &baked, 0, 0, None, false, false, true);
+        assert_eq!(quads(&g), 6);
+        let (lo, hi) = g[&1].extent();
+        assert_eq!((lo, hi), ([0.0, 5.0, 0.0], [16.0, 6.0, 16.0]));
     }
 }

@@ -84,6 +84,8 @@ pub struct Quad {
     pub normal: [f32; 3],
     pub mat: u32,
     pub cull: Option<Dir>,
+    /// Greedy-merge key (axis-aligned full-cell face with unit UV tile), see greedy.rs.
+    pub merge: Option<crate::greedy::MergeInfo>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -506,7 +508,8 @@ impl<'a> Baker<'a> {
         }
         let normal = [n[0] / len, n[1] / len, n[2] / len];
         let cull = cull.map(|c| rotate_dir(c, vx, vy));
-        Ok(Some(Quad { pos, uv: st, normal, mat, cull }))
+        let merge = crate::greedy::merge_info(&pos, &st, normal);
+        Ok(Some(Quad { pos, uv: st, normal, mat, cull, merge }))
     }
 }
 

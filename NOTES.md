@@ -1,4 +1,4 @@
-# Dürer v0.1.2 – Notes
+# Dürer v0.1.3 – Notes
 
 (Earlier notes carried over; version additions at the end.)
 
@@ -176,3 +176,49 @@ and is pinned by `Cargo.lock`.
   the SdfData directly (or write the crate ourselves) to skip text formatting and parsing.
 * Full overworld estimate: 1303 region files × ≤ 106 MB ≈ ≤ 140 GB (many regions are sparser).
   That is still more than the ~65 GB free, so greedy meshing is needed for whole-world exports.
+
+## v0.1.3 additions (2026-11-04): greedy meshing
+
+### How
+* Each baked block quad gets a merge key (`greedy::merge_info`): axis-aligned normal, all corners
+  on one plane, corners exactly the unit square in the other two axes, and an affine UV map with
+  integer origin and a unit integer basis (|det| = 1, one whole texture per cell, any rotation
+  or mirroring). Fluid faces get the same key on the fly: water surfaces (plane 14/16) merge,
+  partial-height water sides do not.
+* Per chunk, mergeable faces go into buckets (material, key, plane). Each bucket is rasterised
+  on its bounding grid and merged with the standard row-run + grow-down greedy algorithm.
+  Merged UVs extend the same affine map, so st runs beyond 1 and the `repeat` wrap tiles
+  exactly as before.
+* Never across chunk borders, so chunk layers stay independent (incremental export, LOD).
+* T-junctions: merged rectangles meet small faces at unshared vertices. Coordinates are exact
+  (integers and k/16), so there are no cracks; the renders show none.
+
+### Verification
+* Unit test: for all 6 directions × 4 UV rotations, every cell of a merged 3×2 rectangle samples
+  the same texels as its own face (mod 1) and the winding/normal is kept. Further tests: L-shapes
+  and material boundaries, rejection of partial/tilted/sub-rect faces, 16×16 floor → 6 quads.
+* `compare_area.py` greedy vs. v0.1.2 (non-greedy, otherwise identical settings): **same area in
+  every (material, direction) group**: 401/401 groups on 16×16 and 980/980 on the full region.
+* Render pixel diff vs. v0.1.2: 4×4 mean 0.04/255 (0.01% of pixels > 24), region mean
+  0.11/255 (0.002%). The remaining pixels are sub-pixel sampling along block edges that are now
+  inside one quad.
+
+### Results
+
+| | v0.1.2 (USDC) | v0.1.3 (USDC + greedy) |
+|---|---|---|
+| 4×4 faces / chunk layers | 118 916 / 2.8 MB | 37 207 (3.2×) / 1.7 MB |
+| 16×16 faces / chunk layers | 755 859 / 17.1 MB | 310 505 (2.4×) / 11.3 MB |
+| region faces / chunk layers | 4 774 817 / 106 MB | 1 810 555 (2.64×) / 68 MB |
+| region export, 14 threads | 1.87 s | 1.99 s |
+| region export, 1 thread | 11.06 s | 7.37 s |
+| region Blender import | 13.5–24.2 s | 12.4 s |
+| region peak RSS | 499 MB | 486 MB |
+
+Files shrink less than faces (1.56×): shared points and the st/normal arrays don't scale with face
+count, and the first-pass merge leaves non-mergeable geometry (plants, leaves edges, slabs,
+stairs, cross-sections of ore patches) as is.
+
+Full-overworld estimate: output/input ratio on r.-1.-1 is about 68 MB / 10.6 MB ≈ 6.4. With 9.1 GB of
+overworld region files that is about 58 GB, too close to the ~65 GB free, so it was not run. A sparse
+region would be a cheaper sample for a better estimate.

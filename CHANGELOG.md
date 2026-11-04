@@ -1,5 +1,15 @@
 # Dürer changelog
 
+## v0.1.3 (2026-11-04)
+
+* **Greedy meshing** (new default, `--no-greedy` to disable): coplanar full block faces with the
+  same material and UV orientation merge into rectangles per chunk; textures tile via repeat UVs.
+  Full region 4.77 M → 1.81 M faces, 106 → 68 MB; renders unchanged (pixel diff 0.11/255).
+* Water surfaces merge as well; partial faces, plants and tilted faces stay per block.
+* New `tools/compare_area.py` (area per material and direction, greedy == non-greedy).
+* 4 new unit tests (texel-exact merging for all directions × rotations, L-shapes, rejection rules,
+  16×16 floor → 6 quads). 29 tests total. numpy and pillow added to the project venv.
+
 ## v0.1.2 (2026-11-04)
 
 * **USDC chunk layers** (new default, `--format usdc|usda`): written with the pure-Rust `openusd`
