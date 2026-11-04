@@ -7,6 +7,7 @@ Writes <out_dir>/render_oblique.png, render_top.png and blender_report.json.
 import json
 import math
 import sys
+import time
 
 import bpy
 from mathutils import Vector
@@ -17,7 +18,9 @@ samples = int(argv[2]) if len(argv) > 2 else 32
 res_x = int(argv[3]) if len(argv) > 3 else 1280
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
+_t = time.time()
 bpy.ops.wm.usd_import(filepath=stage)
+import_seconds = time.time() - _t
 
 meshes = [o for o in bpy.data.objects if o.type == "MESH"]
 # Minecraft textures are 16x16 pixel art: use nearest filtering.
@@ -42,7 +45,7 @@ for o in meshes:
 center = (lo + hi) / 2
 size = hi - lo
 report = {
-    "objects": len(bpy.data.objects), "meshes": len(meshes), "materials": len(bpy.data.materials),
+    "import_seconds": round(import_seconds, 2), "objects": len(bpy.data.objects), "meshes": len(meshes), "materials": len(bpy.data.materials),
     "images": len(bpy.data.images), "polygons": polys, "closest_nodes": closest,
     "bbox_min_blender": list(lo), "bbox_max_blender": list(hi), "size_blender": list(size),
     "missing_images": [i.filepath for i in bpy.data.images if not i.has_data and not i.packed_file and i.size[0] == 0],

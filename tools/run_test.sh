@@ -43,7 +43,7 @@ cat $RUN/export_stdout.txt >> $LOG
   echo "## export_stats.json (excerpt)"
   $PY -c "
 import json; s=json.load(open('$RUN/stage/export_stats.json'))
-for k in ['threads','chunks_requested','chunks_loaded_incl_halo','chunks_exported','chunks_empty','quads','materials','usda_bytes','texture_bytes','y_range_emitted','seconds','chunks_per_second','peak_rss_mb','chunk_errors','chunks_skipped_not_full']:
+for k in ['threads','chunks_requested','chunks_loaded_incl_halo','chunks_exported','chunks_empty','quads','materials','chunk_format','layer_bytes','texture_bytes','y_range_emitted','seconds','chunks_per_second','peak_rss_mb','chunk_errors','chunks_skipped_not_full']:
     print(f'{k}: {s[k]}')
 "
   echo "output size: $(du -sh $RUN/stage | cut -f1)"

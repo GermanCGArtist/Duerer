@@ -32,6 +32,7 @@ pub struct Options {
     /// Cap the export box with side walls and a floor (only with --region).
     pub closed_edges: bool,
     pub water_opacity: f32,
+    pub format: usd::LayerFormat,
     pub texture_scale: u32,
     pub command_line: String,
 }
@@ -229,6 +230,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         let clip = o.region;
         let cave = o.cave_cull;
         let closed = o.closed_edges;
+        let fmt = o.format;
         let results: Vec<Result<Option<(i32, i32, usize, u64, f32, f32)>>> = to_mesh
             .par_iter()
             .map(|c| {
@@ -246,8 +248,8 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                     lo = lo.min(a[1]);
                     hi = hi.max(b[1]);
                 }
-                let path = out_dir.join("chunks").join(format!("c.{}.{}.usda", c.cx, c.cz));
-                let bytes = usd::write_chunk_layer(&path, c.cx, c.cz, &sorted)?;
+                let path = out_dir.join("chunks").join(format!("c.{}.{}.{}", c.cx, c.cz, fmt.ext()));
+                let bytes = usd::write_chunk_layer(&path, c.cx, c.cz, &sorted, fmt)?;
                 Ok(Some((c.cx, c.cz, quads, bytes, lo, hi)))
             })
             .collect();
@@ -268,7 +270,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         refs.sort();
         tm.mesh_write += t.elapsed().as_secs_f64();
         if !refs.is_empty() {
-            let refs: Vec<String> = refs.iter().map(|(cz, cx)| format!("../chunks/c.{cx}.{cz}.usda")).collect();
+            let refs: Vec<String> = refs.iter().map(|(cz, cx)| format!("../chunks/c.{cx}.{cz}.{}", o.format.ext())).collect();
             let name = format!("r.{rx}.{rz}.usda");
             total_bytes += usd::write_ref_layer(&o.out.join("regions").join(&name), &refs, "")?;
             region_layers.push(format!("./regions/{name}"));
@@ -319,7 +321,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         "quads": total_quads,
         "block_states": baked.len(),
         "materials": mats.list.len(),
-        "usda_bytes": total_bytes,
+        "layer_bytes": total_bytes,
         "texture_bytes": tex_bytes,
         "y_range_emitted": [ymin, ymax],
         "block_entities_skipped": block_entities,
@@ -331,6 +333,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         "cave_cull": o.cave_cull,
         "closed_edges": o.closed_edges,
         "water_opacity": o.water_opacity,
+        "chunk_format": o.format.ext(),
         "seconds": {
             "total": elapsed,
             "load": tm.load, "bake": tm.bake, "tile": tm.tile, "flood": tm.flood, "mesh_write": tm.mesh_write
@@ -340,7 +343,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
     });
     std::fs::write(o.out.join("export_stats.json"), serde_json::to_string_pretty(&stats)?)?;
     println!(
-        "done: {} chunk layers, {} quads, {} materials, {:.1} MB USDA + {:.1} MB textures in {:.2}s ({:.1} chunks/s, {} threads), peak RSS {:.0} MB",
+        "done: {} chunk layers, {} quads, {} materials, {:.1} MB layers + {:.1} MB textures in {:.2}s ({:.1} chunks/s, {} threads), peak RSS {:.0} MB",
         n_exported,
         total_quads,
         mats.list.len(),

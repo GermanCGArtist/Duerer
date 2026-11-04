@@ -1,6 +1,6 @@
 [package]
 name = "duerer"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Fast multithreaded Minecraft Java (1.18+) to OpenUSD exporter"
 
@@ -18,6 +18,7 @@ serde_json = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 libc = "0.2"
+openusd = "0.8"
 
 [profile.release]
 opt-level = 3

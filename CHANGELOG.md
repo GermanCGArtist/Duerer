@@ -1,5 +1,14 @@
 # Dürer changelog
 
+## v0.1.2 (2026-11-04)
+
+* **USDC chunk layers** (new default, `--format usdc|usda`): written with the pure-Rust `openusd`
+  crate 0.8 (crate version 0.12.0). Full region 297 MB → 106 MB; pxr opens and reads it 4.6× faster.
+  Export is slower (1.08 s → 1.87 s per region on 14 threads) because of the text round trip.
+* Root, region and material layers stay USDA.
+* New `tools/compare_stages.py`: USDA and USDC exports of the same area are value-identical.
+* `tools/blender_render.py` reports Blender's import time; stats key `usda_bytes` → `layer_bytes`.
+
 ## v0.1.1 (2026-11-04)
 
 * **Closed edges** (new default): `--region` exports are capped with cross-section side walls

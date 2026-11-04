@@ -59,6 +59,9 @@ enum Cmd {
         /// Water opacity in the UsdPreviewSurface (Blender 5 turns 1-opacity into transmission)
         #[arg(long, default_value_t = 0.85)]
         water_opacity: f32,
+        /// Chunk layer format: usdc (binary, default) or usda (text)
+        #[arg(long, default_value = "usdc", value_parser = ["usdc", "usda"])]
+        format: String,
         /// Do not treat the tile border as an opening when flood-filling caves (more aggressive culling)
         #[arg(long)]
         no_wall_seeds: bool,
@@ -97,7 +100,7 @@ fn main() -> Result<()> {
                 println!("client jar:   {}", world::find_client_jar(&v).map(|p| p.display().to_string()).unwrap_or("not found".into()));
             }
         }
-        Cmd::Export { world, out, resourcepacks, region, dimension, threads, client_jar, no_textures, no_cave_cull, open_edges, water_opacity, no_wall_seeds, texture_scale } => {
+        Cmd::Export { world, out, resourcepacks, region, dimension, threads, client_jar, no_textures, no_cave_cull, open_edges, water_opacity, format, no_wall_seeds, texture_scale } => {
             if let Some(n) = threads {
                 rayon::ThreadPoolBuilder::new().num_threads(n).build_global()?;
             }
@@ -113,6 +116,7 @@ fn main() -> Result<()> {
                 seed_walls: !no_wall_seeds,
                 closed_edges: !open_edges,
                 water_opacity: water_opacity.clamp(0.0, 1.0),
+                format: if format == "usda" { usd::LayerFormat::Usda } else { usd::LayerFormat::Usdc },
                 texture_scale,
                 command_line: std::env::args().collect::<Vec<_>>().join(" "),
             };

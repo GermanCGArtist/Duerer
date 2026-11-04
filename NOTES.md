@@ -1,6 +1,6 @@
-# Dürer v0.1.1 – Notes
+# Dürer v0.1.2 – Notes
 
-(v0.1.0 notes carried over; v0.1.1 additions at the end.)
+(Earlier notes carried over; version additions at the end.)
 
 ## Example world: `exampleworld/bestes_proejct_02` (read-only)
 
@@ -141,3 +141,38 @@ Tested on Blender 5.3.0 with a small stage:
 
 All runs: UsdValidation 0 errors / 0 warnings, bbox match (region: 0.058 torch overhang),
 1- and 14-thread outputs byte-identical, Blender import polygon count = USD face count.
+
+## v0.1.2 additions (2026-11-04): USDC output
+
+### Choice: openusd crate instead of an own crate writer
+`openusd` is now at **0.8.0** (it was 0.5.0 in the v0.1.0 check). It reads and writes usda/usdc/usdz,
+its composition and binary parsing pass the AOUSD Core Spec 1.0 suites, and it has a `CrateWriter`
+(crate version 0.12.0, LZ4 for section tables and integer arrays). That beat hand-writing the
+crate format. Integration is the simplest possible: the existing USDA text of each chunk is
+parsed by openusd's text reader and re-encoded by its crate writer. Only chunk layers go binary;
+root, region and material layers stay USDA.
+
+Risk: openusd promises no API stability before 1.0. The usage is 4 calls in `usd::write_layer`
+and is pinned by `Cargo.lock`.
+
+### Results (full region r.-1.-1, 1024 chunks, closed edges)
+
+| | USDA (v0.1.1) | USDC (v0.1.2) |
+|---|---|---|
+| chunk layers on disk | 297 MB | 106 MB (2.8× smaller) |
+| export time, 14 threads | 1.08 s | 1.87 s |
+| export time, 1 thread | 4.39 s | 11.06 s |
+| pxr: open stage + read all points/indices | 4.4 s | 0.96 s (4.6× faster) |
+| Blender 5.3 import (noisy, 2 runs) | 20.5 / 25.9 s | 24.2 / 13.5 s |
+
+* Same content: `compare_stages.py` on the 16×16 area exported as USDA and as USDC finds
+  5022 prims and 133 867 properties with **0 differences**.
+* Size parity with Pixar's writer: the same 256 chunk layers converted by pxr (`Sdf.Layer.Export`,
+  crate 0.8.0) are 16 MB, openusd's are 17 MB.
+* pxr 26.08 (usd-core) and Blender 5.3 read crate 0.12.0 without problems.
+* Blender's import time is dominated by building ~27 k Blender objects, not by parsing USD,
+  so it barely changes.
+* The extra export time is the text round trip (`mesh_write` 0.35 s → 1.12 s). Next step: author
+  the SdfData directly (or write the crate ourselves) to skip text formatting and parsing.
+* Full overworld estimate: 1303 region files × ≤ 106 MB ≈ ≤ 140 GB (many regions are sparser).
+  That is still more than the ~65 GB free, so greedy meshing is needed for whole-world exports.

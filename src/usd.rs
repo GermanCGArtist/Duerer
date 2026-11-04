@@ -94,7 +94,50 @@ fn ints(s: &mut String, v: impl Iterator<Item = u32>) {
 }
 
 /// Write one chunk layer. Returns bytes written.
-pub fn write_chunk_layer(path: &Path, cx: i32, cz: i32, meshes: &[(&Material, &MeshBuf)]) -> Result<u64> {
+/// On-disk format of the chunk layers (the bulk of the output).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerFormat {
+    Usda,
+    /// Binary crate file written by the `openusd` crate (crate version 0.12.0,
+    /// LZ4-compressed integer arrays and section tables).
+    Usdc,
+}
+
+impl LayerFormat {
+    pub fn ext(self) -> &'static str {
+        match self {
+            LayerFormat::Usda => "usda",
+            LayerFormat::Usdc => "usdc",
+        }
+    }
+}
+
+/// Write layer text either as-is or converted to a binary crate file.
+/// The USDA text is the single source of truth for both formats; for USDC it is parsed by
+/// openusd's text reader and re-encoded by its crate writer.
+/// TODO(perf): author the SdfData directly instead of round-tripping through text.
+pub fn write_layer(path: &Path, text: String, format: LayerFormat) -> Result<u64> {
+    match format {
+        LayerFormat::Usda => {
+            std::fs::write(path, &text)?;
+            Ok(text.len() as u64)
+        }
+        LayerFormat::Usdc => {
+            use openusd::sdf::LayerRegistry;
+            use std::io::Write as _;
+            let src = path.display().to_string();
+            let usda = LayerRegistry::find_by_id("usda").ok_or_else(|| anyhow::anyhow!("openusd: no usda format"))?;
+            let usdc = LayerRegistry::find_by_id("usdc").ok_or_else(|| anyhow::anyhow!("openusd: no usdc format"))?;
+            let data = usda.read_bytes(text.into_bytes().into(), &src).map_err(|e| anyhow::anyhow!("openusd parse {src}: {e}"))?;
+            let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+            usdc.write(&*data, &mut f).map_err(|e| anyhow::anyhow!("openusd write {src}: {e}"))?;
+            f.flush()?;
+            Ok(std::fs::metadata(path)?.len())
+        }
+    }
+}
+
+pub fn write_chunk_layer(path: &Path, cx: i32, cz: i32, meshes: &[(&Material, &MeshBuf)], format: LayerFormat) -> Result<u64> {
     let quads: usize = meshes.iter().map(|(_, m)| m.quads).sum();
     let mut s = String::with_capacity(4096 + quads * 60);
     header(&mut s, "");
@@ -134,8 +177,7 @@ pub fn write_chunk_layer(path: &Path, cx: i32, cz: i32, meshes: &[(&Material, &M
         let _ = write!(s, "                rel material:binding = </World/Materials/{}>\n            }}\n", mat.name);
     }
     s.push_str("        }\n    }\n}\n");
-    std::fs::write(path, &s)?;
-    Ok(s.len() as u64)
+    write_layer(path, s, format)
 }
 
 /// A layer whose /World references a list of other layers (relative paths).
