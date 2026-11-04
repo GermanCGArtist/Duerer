@@ -137,13 +137,18 @@ pub fn write_layer(path: &Path, text: String, format: LayerFormat) -> Result<u64
     }
 }
 
+/// One LOD variant of a chunk: name ("full", "lod1", ...) and its meshes.
+pub type Variant<'a> = (&'a str, Vec<(&'a Material, &'a MeshBuf)>);
+
 /// Write one chunk layer. USDC is authored directly as SdfData (no text round trip);
 /// USDA is written as text. Both describe exactly the same layer (unit-tested).
-pub fn write_chunk_layer(path: &Path, cx: i32, cz: i32, meshes: &[(&Material, &MeshBuf)], format: LayerFormat) -> Result<u64> {
+/// With a single variant the meshes sit directly under the chunk prim (no variant set);
+/// with several, they live in the variant set "lod" (first variant = default selection).
+pub fn write_chunk_layer(path: &Path, cx: i32, cz: i32, variants: &[Variant], format: LayerFormat) -> Result<u64> {
     match format {
-        LayerFormat::Usda => write_layer(path, chunk_text(cx, cz, meshes), LayerFormat::Usda),
+        LayerFormat::Usda => write_layer(path, chunk_text(cx, cz, variants), LayerFormat::Usda),
         LayerFormat::Usdc => {
-            let data = chunk_data(cx, cz, meshes)?;
+            let data = chunk_data(cx, cz, variants)?;
             let usdc = openusd::sdf::LayerRegistry::find_by_id("usdc").ok_or_else(|| anyhow::anyhow!("openusd: no usdc format"))?;
             // Encode in memory: the crate writer seeks back to patch offsets, and every seek would
             // flush a BufWriter (many tiny write syscalls). One write at the end instead.
@@ -156,39 +161,93 @@ pub fn write_chunk_layer(path: &Path, cx: i32, cz: i32, meshes: &[(&Material, &M
     }
 }
 
+mod data {
+    use super::*;
+    pub use openusd::gf::{Vec2f, Vec3d, Vec3f};
+    pub use openusd::sdf::{AbstractData, Data, ListOp, Path as SPath, SpecType, Specifier, Value, Variability};
+    pub use openusd::tf::Token;
+
+    pub fn sp(s: &str) -> Result<SPath> {
+        SPath::new(s).map_err(|e| anyhow::anyhow!("bad path {s}: {e:?}"))
+    }
+    fn z(v: f32) -> f32 {
+        if v == 0.0 {
+            0.0
+        } else {
+            v
+        }
+    }
+    pub fn v3(a: &[[f32; 3]]) -> Value {
+        Value::Vec3fVec(a.iter().map(|p| Vec3f { x: z(p[0]), y: z(p[1]), z: z(p[2]) }).collect())
+    }
+    fn ints(a: &[u32]) -> Value {
+        Value::IntVec(a.iter().map(|&v| v as i32).collect())
+    }
+    pub fn tok(s: &str) -> Value {
+        Value::Token(Token::from(s))
+    }
+    pub fn toks(v: &[&str]) -> Value {
+        Value::TokenVec(v.iter().map(|s| Token::from(*s)).collect())
+    }
+    pub fn set(d: &mut Data, p: &SPath, k: &str, v: Value) {
+        AbstractData::set_field(d, p, k, v);
+    }
+    pub fn prim(d: &mut Data, p: &SPath, ty: &str) {
+        d.create_spec(p.clone(), SpecType::Prim);
+        set(d, p, "specifier", Value::Specifier(Specifier::Def));
+        set(d, p, "typeName", Value::Token(Token::from(ty)));
+    }
+    pub fn attr(d: &mut Data, p: &SPath, ty: &str, v: Value, interp: Option<&str>, uniform: bool) {
+        d.create_spec(p.clone(), SpecType::Attribute);
+        set(d, p, "typeName", Value::Token(Token::from(ty)));
+        set(d, p, "default", v);
+        if let Some(i) = interp {
+            set(d, p, "interpolation", Value::Token(Token::from(i)));
+        }
+        if uniform {
+            set(d, p, "variability", Value::Variability(Variability::Uniform));
+        }
+    }
+    /// One mesh prim at `mp` (an absolute prim path, possibly inside a variant).
+    pub fn mesh(d: &mut Data, mp: &str, mat: &Material, m: &MeshBuf) -> Result<()> {
+        let mpath = sp(mp)?;
+        prim(d, &mpath, "Mesh");
+        let mut api = ListOp::<Token>::default();
+        api.prepended_items = vec![Token::from("MaterialBindingAPI")];
+        set(d, &mpath, "apiSchemas", Value::TokenListOp(api));
+        set(
+            d,
+            &mpath,
+            "propertyChildren",
+            toks(&["extent", "faceVertexCounts", "faceVertexIndices", "points", "primvars:normals", "primvars:normals:indices", "primvars:st", "primvars:st:indices", "primvars:displayColor", "subdivisionScheme", "material:binding"]),
+        );
+        let (lo, hi) = m.extent();
+        let a = |n: &str| sp(&format!("{mp}.{n}"));
+        attr(d, &a("extent")?, "float3[]", v3(&[lo, hi]), None, false);
+        attr(d, &a("faceVertexCounts")?, "int[]", Value::IntVec(vec![4; m.quads]), None, false);
+        attr(d, &a("faceVertexIndices")?, "int[]", ints(&m.fvi), None, false);
+        attr(d, &a("points")?, "point3f[]", v3(&m.points), None, false);
+        attr(d, &a("primvars:normals")?, "normal3f[]", v3(&m.normals), Some("uniform"), false);
+        attr(d, &a("primvars:normals:indices")?, "int[]", ints(&m.ni), None, false);
+        let st = Value::Vec2fVec(m.st.iter().map(|t| Vec2f { x: z(t[0]), y: z(t[1]) }).collect());
+        attr(d, &a("primvars:st")?, "texCoord2f[]", st, Some("faceVarying"), false);
+        attr(d, &a("primvars:st:indices")?, "int[]", ints(&m.sti), None, false);
+        attr(d, &a("primvars:displayColor")?, "color3f[]", v3(&[mat.color]), Some("constant"), false);
+        attr(d, &a("subdivisionScheme")?, "token", tok("none"), None, true);
+        let rel = a("material:binding")?;
+        d.create_spec(rel.clone(), SpecType::Relationship);
+        set(d, &rel, "targetPaths", Value::PathListOp(ListOp::explicit([sp(&format!("/World/Materials/{}", mat.name))?])));
+        set(d, &rel, "variability", Value::Variability(Variability::Uniform));
+        Ok(())
+    }
+}
+
 /// The chunk layer as openusd SdfData, field for field what openusd's USDA parser produces
 /// from `chunk_text` (same spec types, field names, value types, child order; -0.0 written as 0
 /// like the text writer does).
-pub fn chunk_data(cx: i32, cz: i32, meshes: &[(&Material, &MeshBuf)]) -> Result<openusd::sdf::Data> {
-    use openusd::gf::{Vec2f, Vec3d, Vec3f};
-    use openusd::sdf::{AbstractData, Data, ListOp, Path as SPath, SpecType, Specifier, Value, Variability};
-    use openusd::tf::Token;
-    let sp = |s: &str| SPath::new(s).map_err(|e| anyhow::anyhow!("bad path {s}: {e:?}"));
-    let z = |v: f32| if v == 0.0 { 0.0 } else { v };
-    let v3 = |a: &[[f32; 3]]| Value::Vec3fVec(a.iter().map(|p| Vec3f { x: z(p[0]), y: z(p[1]), z: z(p[2]) }).collect());
-    let ints = |a: &[u32]| Value::IntVec(a.iter().map(|&v| v as i32).collect());
-    let tok = |s: &str| Value::Token(Token::from(s));
-    let toks = |v: &[&str]| Value::TokenVec(v.iter().map(|s| Token::from(*s)).collect());
-
+pub fn chunk_data(cx: i32, cz: i32, variants: &[Variant]) -> Result<openusd::sdf::Data> {
+    use data::*;
     let mut d = Data::new();
-    let mut set = |d: &mut Data, p: &SPath, k: &str, v: Value| AbstractData::set_field(d, p, k, v);
-    let prim = |d: &mut Data, p: &SPath, ty: &str| {
-        d.create_spec(p.clone(), SpecType::Prim);
-        AbstractData::set_field(d, p, "specifier", Value::Specifier(Specifier::Def));
-        AbstractData::set_field(d, p, "typeName", Value::Token(Token::from(ty)));
-    };
-    let attr = |d: &mut Data, p: &SPath, ty: &str, v: Value, interp: Option<&str>, uniform: bool| {
-        d.create_spec(p.clone(), SpecType::Attribute);
-        AbstractData::set_field(d, p, "typeName", Value::Token(Token::from(ty)));
-        AbstractData::set_field(d, p, "default", v);
-        if let Some(i) = interp {
-            AbstractData::set_field(d, p, "interpolation", Value::Token(Token::from(i)));
-        }
-        if uniform {
-            AbstractData::set_field(d, p, "variability", Value::Variability(Variability::Uniform));
-        }
-    };
-
     let root = sp("/")?;
     d.create_spec(root.clone(), SpecType::PseudoRoot);
     set(&mut d, &root, "defaultPrim", tok("World"));
@@ -208,85 +267,97 @@ pub fn chunk_data(cx: i32, cz: i32, meshes: &[(&Material, &MeshBuf)]) -> Result<
     let c = sp(&cpath)?;
     prim(&mut d, &c, "Xform");
     set(&mut d, &c, "customData", Value::Dictionary([("chunkX".to_string(), Value::Int(cx)), ("chunkZ".to_string(), Value::Int(cz))].into_iter().collect()));
-    let names: Vec<&str> = meshes.iter().map(|(m, _)| m.name.as_str()).collect();
-    set(&mut d, &c, "primChildren", toks(&names));
+    // field order as in v0.1.7 (primChildren before propertyChildren) keeps non-LOD output byte-identical
+    if variants.len() == 1 {
+        let names: Vec<&str> = variants[0].1.iter().map(|(m, _)| m.name.as_str()).collect();
+        set(&mut d, &c, "primChildren", toks(&names));
+    }
     set(&mut d, &c, "propertyChildren", toks(&["xformOp:translate", "xformOpOrder"]));
     attr(&mut d, &sp(&format!("{cpath}.xformOp:translate"))?, "double3", Value::Vec3d(Vec3d { x: (cx * 16) as f64, y: 0.0, z: (cz * 16) as f64 }), None, false);
     attr(&mut d, &sp(&format!("{cpath}.xformOpOrder"))?, "token[]", toks(&["xformOp:translate"]), None, true);
 
-    for (mat, m) in meshes {
-        let mp = format!("{cpath}/{}", mat.name);
-        let mpath = sp(&mp)?;
-        prim(&mut d, &mpath, "Mesh");
-        let mut api = ListOp::<Token>::default();
-        api.prepended_items = vec![Token::from("MaterialBindingAPI")];
-        set(&mut d, &mpath, "apiSchemas", Value::TokenListOp(api));
-        set(
-            &mut d,
-            &mpath,
-            "propertyChildren",
-            toks(&["extent", "faceVertexCounts", "faceVertexIndices", "points", "primvars:normals", "primvars:normals:indices", "primvars:st", "primvars:st:indices", "primvars:displayColor", "subdivisionScheme", "material:binding"]),
-        );
-        let (lo, hi) = m.extent();
-        let a = |n: &str| sp(&format!("{mp}.{n}"));
-        attr(&mut d, &a("extent")?, "float3[]", v3(&[lo, hi]), None, false);
-        attr(&mut d, &a("faceVertexCounts")?, "int[]", Value::IntVec(vec![4; m.quads]), None, false);
-        attr(&mut d, &a("faceVertexIndices")?, "int[]", ints(&m.fvi), None, false);
-        attr(&mut d, &a("points")?, "point3f[]", v3(&m.points), None, false);
-        attr(&mut d, &a("primvars:normals")?, "normal3f[]", v3(&m.normals), Some("uniform"), false);
-        attr(&mut d, &a("primvars:normals:indices")?, "int[]", ints(&m.ni), None, false);
-        let st = Value::Vec2fVec(m.st.iter().map(|t| Vec2f { x: z(t[0]), y: z(t[1]) }).collect());
-        attr(&mut d, &a("primvars:st")?, "texCoord2f[]", st, Some("faceVarying"), false);
-        attr(&mut d, &a("primvars:st:indices")?, "int[]", ints(&m.sti), None, false);
-        attr(&mut d, &a("primvars:displayColor")?, "color3f[]", v3(&[mat.color]), Some("constant"), false);
-        attr(&mut d, &a("subdivisionScheme")?, "token", tok("none"), None, true);
-        let rel = a("material:binding")?;
-        d.create_spec(rel.clone(), SpecType::Relationship);
-        set(&mut d, &rel, "targetPaths", Value::PathListOp(ListOp::explicit([sp(&format!("/World/Materials/{}", mat.name))?])));
-        set(&mut d, &rel, "variability", Value::Variability(Variability::Uniform));
+    if variants.len() == 1 {
+        for (mat, m) in &variants[0].1 {
+            mesh(&mut d, &format!("{cpath}/{}", mat.name), mat, m)?;
+        }
+    } else {
+        set(&mut d, &c, "variantSelection", Value::VariantSelectionMap([("lod".to_string(), variants[0].0.to_string())].into_iter().collect()));
+        set(&mut d, &c, "variantSetChildren", toks(&["lod"]));
+        let mut vs = ListOp::<String>::default();
+        vs.prepended_items = vec!["lod".to_string()];
+        set(&mut d, &c, "variantSetNames", Value::StringListOp(vs));
+        let vset = sp(&format!("{cpath}{{lod=}}"))?;
+        d.create_spec(vset.clone(), SpecType::VariantSet);
+        let vnames: Vec<&str> = variants.iter().map(|v| v.0).collect();
+        set(&mut d, &vset, "variantChildren", toks(&vnames));
+        for (vname, meshes) in variants {
+            let vp = format!("{cpath}{{lod={vname}}}");
+            let vpath = sp(&vp)?;
+            d.create_spec(vpath.clone(), SpecType::Variant);
+            if !meshes.is_empty() {
+                let names: Vec<&str> = meshes.iter().map(|(m, _)| m.name.as_str()).collect();
+                set(&mut d, &vpath, "primChildren", toks(&names));
+            }
+            for (mat, m) in meshes {
+                mesh(&mut d, &format!("{vp}{}", mat.name), mat, m)?;
+            }
+        }
     }
     Ok(d)
 }
 
+fn mesh_text(s: &mut String, mat: &Material, m: &MeshBuf) {
+    let (lo, hi) = m.extent();
+    let _ = write!(s, "\n            def Mesh \"{}\" (\n                prepend apiSchemas = [\"MaterialBindingAPI\"]\n            )\n            {{\n", mat.name);
+    s.push_str("                float3[] extent = ");
+    vec3s(s, &[lo, hi]);
+    s.push_str("\n                int[] faceVertexCounts = ");
+    ints(s, std::iter::repeat_n(4u32, m.quads));
+    s.push_str("\n                int[] faceVertexIndices = ");
+    ints(s, m.fvi.iter().copied());
+    s.push_str("\n                point3f[] points = ");
+    vec3s(s, &m.points);
+    s.push_str("\n                normal3f[] primvars:normals = ");
+    vec3s(s, &m.normals);
+    s.push_str(" (\n                    interpolation = \"uniform\"\n                )\n                int[] primvars:normals:indices = ");
+    ints(s, m.ni.iter().copied());
+    s.push_str("\n                texCoord2f[] primvars:st = ");
+    vec2s(s, &m.st);
+    s.push_str(" (\n                    interpolation = \"faceVarying\"\n                )\n                int[] primvars:st:indices = ");
+    ints(s, m.sti.iter().copied());
+    let c = mat.color;
+    let _ = write!(s, "\n                color3f[] primvars:displayColor = [({}, {}, {})] (\n                    interpolation = \"constant\"\n                )\n", c[0], c[1], c[2]);
+    s.push_str("                uniform token subdivisionScheme = \"none\"\n");
+    let _ = write!(s, "                rel material:binding = </World/Materials/{}>\n            }}\n", mat.name);
+}
+
 /// Chunk layer as USDA text (the reference for `chunk_data`).
-pub fn chunk_text(cx: i32, cz: i32, meshes: &[(&Material, &MeshBuf)]) -> String {
-    let quads: usize = meshes.iter().map(|(_, m)| m.quads).sum();
+pub fn chunk_text(cx: i32, cz: i32, variants: &[Variant]) -> String {
+    let quads: usize = variants.iter().flat_map(|v| v.1.iter()).map(|(_, m)| m.quads).sum();
     let mut s = String::with_capacity(4096 + quads * 60);
     header(&mut s, "");
     let name = format!("c_{}_{}", prim_coord(cx), prim_coord(cz));
+    let vmeta = if variants.len() > 1 { format!("            variants = {{\n                string lod = \"{}\"\n            }}\n            prepend variantSets = \"lod\"\n", variants[0].0) } else { String::new() };
     let _ = write!(
         s,
-        "def Xform \"World\"\n{{\n    def Scope \"Chunks\"\n    {{\n        def Xform \"{name}\" (\n            customData = {{\n                int chunkX = {cx}\n                int chunkZ = {cz}\n            }}\n        )\n        {{\n            double3 xformOp:translate = ({}, 0, {})\n            uniform token[] xformOpOrder = [\"xformOp:translate\"]\n",
+        "def Xform \"World\"\n{{\n    def Scope \"Chunks\"\n    {{\n        def Xform \"{name}\" (\n            customData = {{\n                int chunkX = {cx}\n                int chunkZ = {cz}\n            }}\n{vmeta}        )\n        {{\n            double3 xformOp:translate = ({}, 0, {})\n            uniform token[] xformOpOrder = [\"xformOp:translate\"]\n",
         cx * 16,
         cz * 16
     );
-    for (mat, m) in meshes {
-        let (lo, hi) = m.extent();
-        let _ = write!(s, "\n            def Mesh \"{}\" (\n                prepend apiSchemas = [\"MaterialBindingAPI\"]\n            )\n            {{\n", mat.name);
-        s.push_str("                float3[] extent = ");
-        vec3s(&mut s, &[lo, hi]);
-        s.push_str("\n                int[] faceVertexCounts = ");
-        ints(&mut s, std::iter::repeat_n(4u32, m.quads));
-        s.push_str("\n                int[] faceVertexIndices = ");
-        ints(&mut s, m.fvi.iter().copied());
-        s.push_str("\n                point3f[] points = ");
-        vec3s(&mut s, &m.points);
-        s.push_str("\n                normal3f[] primvars:normals = ");
-        vec3s(&mut s, &m.normals);
-        s.push_str(" (\n                    interpolation = \"uniform\"\n                )\n                int[] primvars:normals:indices = ");
-        ints(&mut s, m.ni.iter().copied());
-        s.push_str("\n                texCoord2f[] primvars:st = ");
-        vec2s(&mut s, &m.st);
-        s.push_str(" (\n                    interpolation = \"faceVarying\"\n                )\n                int[] primvars:st:indices = ");
-        ints(&mut s, m.sti.iter().copied());
-        let c = mat.color;
-        let _ = write!(
-            s,
-            "\n                color3f[] primvars:displayColor = [({}, {}, {})] (\n                    interpolation = \"constant\"\n                )\n",
-            c[0], c[1], c[2]
-        );
-        s.push_str("                uniform token subdivisionScheme = \"none\"\n");
-        let _ = write!(s, "                rel material:binding = </World/Materials/{}>\n            }}\n", mat.name);
+    if variants.len() == 1 {
+        for (mat, m) in &variants[0].1 {
+            mesh_text(&mut s, mat, m);
+        }
+    } else {
+        s.push_str("            variantSet \"lod\" = {\n");
+        for (vname, meshes) in variants {
+            let _ = writeln!(s, "                \"{vname}\" {{");
+            for (mat, m) in meshes {
+                mesh_text(&mut s, mat, m);
+            }
+            s.push_str("                }\n");
+        }
+        s.push_str("            }\n");
     }
     s.push_str("        }\n    }\n}\n");
     s
@@ -398,9 +469,11 @@ mod tests {
         let mut b = MeshBuf::default();
         b.add([[5.0, -64.0, 5.0], [5.0, -63.0, 5.0], [6.0, -63.0, 5.0], [6.0, -64.0, 5.0]], [[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], [0.0, 1.0, 0.0]);
         let (ma, mb) = (mat("stone"), mat("glass_pane_top"));
-        let meshes = [(&ma, &a), (&mb, &b)];
-        let direct = chunk_data(-3, 17, &meshes).unwrap();
-        let text = chunk_text(-3, 17, &meshes);
+        let one: [Variant; 1] = [("full", vec![(&ma, &a), (&mb, &b)])];
+        let lods: [Variant; 3] = [("full", vec![(&ma, &a), (&mb, &b)]), ("lod1", vec![(&mb, &b)]), ("lod2", vec![])];
+        for meshes in [&one[..], &lods[..]] {
+        let direct = chunk_data(-3, 17, meshes).unwrap();
+        let text = chunk_text(-3, 17, meshes);
         let parsed = LayerRegistry::find_by_id("usda").unwrap().read_bytes(text.into_bytes().into(), "t.usda").unwrap();
         let mut pa = parsed.spec_paths();
         let mut pb = direct.spec_paths();
@@ -428,6 +501,7 @@ mod tests {
             for f in parsed.list_fields(p).unwrap_or_default() {
                 assert_eq!(parsed.get_field(p, &f).unwrap(), back.get_field(p, &f).unwrap(), "round trip {p}.{f}");
             }
+        }
         }
     }
 }

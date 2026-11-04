@@ -1,5 +1,12 @@
 # Dürer changelog
 
+## v0.1.8 (2026-11-04)
+
+* **LODs** (`--lod`): per-chunk USD variant set `lod` with full / 2× / 4× / 8× re-voxelised meshes (real
+  textures, culled, greedy, clamped to the box) and a distance-based `lod_selection.usda` sublayer
+  (`--lod-center`, `--lod-distances`). Full region near spawn: 2.11 M → 0.70 M polygons in Blender.
+* Chunk writers (text and direct data) support variant sets; unchanged output without `--lod`. 46 tests.
+
 ## v0.1.7 (2026-11-04)
 
 * **Faster USDC writing:** chunk layers are authored directly as openusd SdfData (no USDA text +

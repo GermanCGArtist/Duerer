@@ -39,8 +39,19 @@ pub struct Options {
     pub tint_step: u8,
     pub light_strength: f32,
     pub emission: bool,
+    /// Write LOD variants (lod1/2/3 = 2x/4x/8x) and a distance-based selection layer.
+    pub lod: bool,
+    pub lod_center: Option<(i32, i32)>,
+    pub lod_distances: [f32; 3],
     pub texture_scale: u32,
     pub command_line: String,
+}
+
+/// Non-empty meshes of a chunk with their materials, sorted by material name.
+fn sorted_meshes<'a>(ms: &'a BTreeMap<u32, crate::mesh::MeshBuf>, mats: &'a [crate::textures::Material]) -> Vec<(&'a crate::textures::Material, &'a crate::mesh::MeshBuf)> {
+    let mut v: Vec<_> = ms.iter().filter(|(_, m)| m.quads > 0).map(|(id, m)| (&mats[*id as usize], m)).collect();
+    v.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    v
 }
 
 pub fn peak_rss_bytes() -> u64 {
@@ -152,6 +163,9 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
     let (mut sign_glyphs, mut missing_glyphs, mut extra_count) = (0usize, 0usize, 0usize);
     let mut tm = Timers::default();
     let mut region_layers = Vec::new();
+    let mut lod_quads = [0usize; 3];
+    let mut lod_selection: Vec<(i32, i32, usize)> = Vec::new();
+    let lod_center = o.lod_center.unwrap_or_else(|| o.region.map(|c| ((c.x1 + c.x2) / 2, (c.z1 + c.z2) / 2)).unwrap_or((0, 0)));
     let (mut n_loaded, mut n_exported, mut n_empty, mut n_partial) = (0usize, 0usize, 0usize, 0usize);
     let n_errors = AtomicUsize::new(0);
     let (mut total_quads, mut total_bytes) = (0usize, 0u64);
@@ -321,17 +335,31 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         let closed = o.closed_edges;
         let fmt = o.format;
         let greedy = o.greedy;
-        let results: Vec<Result<Option<(i32, i32, usize, u64, f32, f32)>>> = to_mesh
+        let lm: Vec<Option<crate::lod::LodMats>> = if o.lod { baked.iter().map(crate::lod::lod_mats).collect() } else { Vec::new() };
+        let mats_all = &baker.mats;
+        let results: Vec<Result<Option<(i32, i32, usize, u64, f32, f32, [usize; 3], usize)>>> = to_mesh
             .par_iter()
             .zip(placed.par_iter())
             .map(|(c, extras)| {
                 let meshes = mesh_chunk(&tile, &baked, c.cx, c.cz, clip, cave, closed, greedy, tints, extras);
-                let list: Vec<_> = meshes.iter().filter(|(_, m)| m.quads > 0).map(|(id, m)| (&mats_list[*id as usize], m)).collect();
-                if list.is_empty() {
+                let sort = |ms| sorted_meshes(ms, mats_list);
+                let sorted = sort(&meshes);
+                if sorted.is_empty() {
                     return Ok(None);
                 }
-                let mut sorted = list;
-                sorted.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+                let lods: Vec<BTreeMap<u32, crate::mesh::MeshBuf>> = if lm.is_empty() {
+                    Vec::new()
+                } else {
+                    crate::lod::FACTORS.iter().map(|&f| crate::lod::mesh_chunk_lod(&tile, &baked, mats_all, &lm, c.cx, c.cz, f, clip, cave, closed, tints)).collect()
+                };
+                let mut lq = [0usize; 3];
+                for (i, l) in lods.iter().enumerate() {
+                    lq[i] = l.values().map(|m| m.quads).sum();
+                }
+                // distance-based default selection (chunk centre to the LOD centre)
+                let (dx, dz) = ((c.cx * 16 + 8 - lod_center.0) as f32, (c.cz * 16 + 8 - lod_center.1) as f32);
+                let dist = (dx * dx + dz * dz).sqrt();
+                let sel = if lods.is_empty() { 0 } else { o.lod_distances.iter().position(|&d| dist < d).unwrap_or(3) };
                 let quads = sorted.iter().map(|(_, m)| m.quads).sum();
                 let (mut lo, mut hi) = (f32::MAX, f32::MIN);
                 for (_, m) in &sorted {
@@ -340,16 +368,26 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                     hi = hi.max(b[1]);
                 }
                 let path = out_dir.join("chunks").join(format!("c.{}.{}.{}", c.cx, c.cz, fmt.ext()));
-                let bytes = usd::write_chunk_layer(&path, c.cx, c.cz, &sorted, fmt)?;
-                Ok(Some((c.cx, c.cz, quads, bytes, lo, hi)))
+                let mut variants: Vec<usd::Variant> = vec![(crate::lod::NAMES[0], sorted)];
+                for (i, l) in lods.iter().enumerate() {
+                    variants.push((crate::lod::NAMES[i + 1], sort(l)));
+                }
+                let bytes = usd::write_chunk_layer(&path, c.cx, c.cz, &variants, fmt)?;
+                Ok(Some((c.cx, c.cz, quads, bytes, lo, hi, lq, sel)))
             })
             .collect();
         let mut refs = Vec::new();
         for r in results {
             match r? {
                 None => n_empty += 1,
-                Some((cx, cz, q, b, lo, hi)) => {
+                Some((cx, cz, q, b, lo, hi, lq, sel)) => {
                     n_exported += 1;
+                    for i in 0..3 {
+                        lod_quads[i] += lq[i];
+                    }
+                    if sel > 0 {
+                        lod_selection.push((cx, cz, sel));
+                    }
                     total_quads += q;
                     total_bytes += b;
                     ymin = ymin.min(lo.floor() as i32);
@@ -380,10 +418,23 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
     let mats = &baker.mats;
     total_bytes += usd::write_materials(&o.out.join("materials.usda"), &mats.list, o.water_opacity)?;
     let mut root_refs = vec!["./materials.usda".to_string()];
+    let mut sublayers = String::new();
+    if o.lod {
+        // Overs in a sublayer of the root are stronger than the referenced chunk layers' default.
+        lod_selection.sort();
+        let mut s = String::from("#usda 1.0\n(\n    doc = \"Duerer LOD selection: chunks not listed use their default variant (full).\"\n)\n\nover \"World\"\n{\n    over \"Chunks\"\n    {\n");
+        for (cx, cz, sel) in &lod_selection {
+            s.push_str(&format!("        over \"c_{}_{}\" (\n            variants = {{\n                string lod = \"{}\"\n            }}\n        )\n        {{\n        }}\n", usd::prim_coord(*cx), usd::prim_coord(*cz), crate::lod::NAMES[*sel]));
+        }
+        s.push_str("    }\n}\n");
+        std::fs::write(o.out.join("lod_selection.usda"), &s)?;
+        total_bytes += s.len() as u64;
+        sublayers = "    subLayers = [\n        @./lod_selection.usda@\n    ]\n".to_string();
+    }
     root_refs.extend(region_layers.iter().cloned());
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let custom = format!(
-        "    customLayerData = {{\n        string duerer_version = \"{}\"\n        string minecraft_version = \"{}\"\n        int data_version = {}\n        string dimension = \"{}\"\n        string world = \"{}\"\n        string command = \"{}\"\n    }}\n    doc = \"Exported by Duerer. Y-up, 1 unit = 1 block = 1 m, Minecraft world coordinates.\"\n",
+        "{sublayers}    customLayerData = {{\n        string duerer_version = \"{}\"\n        string minecraft_version = \"{}\"\n        int data_version = {}\n        string dimension = \"{}\"\n        string world = \"{}\"\n        string command = \"{}\"\n    }}\n    doc = \"Exported by Duerer. Y-up, 1 unit = 1 block = 1 m, Minecraft world coordinates.\"\n",
         env!("CARGO_PKG_VERSION"),
         esc(info.version_name.as_deref().unwrap_or("")),
         info.data_version.unwrap_or(0),
@@ -431,6 +482,11 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         "tint_step": o.tint_step,
         "biomes_seen": reg.biome_names().len().saturating_sub(1),
         "tint_materials": tint_map.len(),
+        "lod": o.lod,
+        "lod_center": [lod_center.0, lod_center.1],
+        "lod_distances": o.lod_distances,
+        "lod_quads": lod_quads,
+        "lod_selected_counts": [n_exported - lod_selection.len(), lod_selection.iter().filter(|s| s.2 == 1).count(), lod_selection.iter().filter(|s| s.2 == 2).count(), lod_selection.iter().filter(|s| s.2 == 3).count()],
         "emissive_materials": baker.mats.list.iter().filter(|m| m.emissive.is_some()).count(),
         "light_strength": o.light_strength,
         "block_entity_extras": extra_count,

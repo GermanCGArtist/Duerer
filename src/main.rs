@@ -10,6 +10,7 @@ mod export;
 mod font;
 mod greedy;
 mod light;
+mod lod;
 mod mesh;
 mod model;
 mod nbt;
@@ -88,6 +89,16 @@ enum Cmd {
         /// No emissive materials for light-emitting blocks
         #[arg(long)]
         no_emission: bool,
+        /// Write LOD variants per chunk (lod1/lod2/lod3 = 2x/4x/8x blocks per cell) and a
+        /// distance-based selection layer (lod_selection.usda)
+        #[arg(long)]
+        lod: bool,
+        /// Centre for the LOD distances, block x,z (default: centre of --region)
+        #[arg(long, allow_hyphen_values = true)]
+        lod_center: Option<String>,
+        /// Distances in blocks where lod1, lod2, lod3 start
+        #[arg(long, default_value = "128,256,512")]
+        lod_distances: String,
         /// Do not treat the tile border as an opening when flood-filling caves (more aggressive culling)
         #[arg(long)]
         no_wall_seeds: bool,
@@ -126,7 +137,7 @@ fn main() -> Result<()> {
                 println!("client jar:   {}", world::find_client_jar(&v).map(|p| p.display().to_string()).unwrap_or("not found".into()));
             }
         }
-        Cmd::Export { world, out, resourcepacks, region, dimension, threads, client_jar, no_textures, no_cave_cull, open_edges, water_opacity, format, no_greedy, no_biome_tint, biome_blend, tint_step, light_strength, no_emission, no_wall_seeds, texture_scale } => {
+        Cmd::Export { world, out, resourcepacks, region, dimension, threads, client_jar, no_textures, no_cave_cull, open_edges, water_opacity, format, no_greedy, no_biome_tint, biome_blend, tint_step, light_strength, no_emission, lod, lod_center, lod_distances, no_wall_seeds, texture_scale } => {
             if let Some(n) = threads {
                 rayon::ThreadPoolBuilder::new().num_threads(n).build_global()?;
             }
@@ -148,6 +159,24 @@ fn main() -> Result<()> {
                 tint_step: tint_step.max(1),
                 light_strength: light_strength.max(0.0),
                 emission: !no_emission,
+                lod,
+                lod_center: lod_center
+                    .as_deref()
+                    .map(|s| -> Result<(i32, i32)> {
+                        let v: Vec<i32> = s.split(',').map(|p| p.trim().parse()).collect::<Result<_, _>>()?;
+                        if v.len() != 2 {
+                            bail!("--lod-center needs x,z");
+                        }
+                        Ok((v[0], v[1]))
+                    })
+                    .transpose()?,
+                lod_distances: {
+                    let v: Vec<f32> = lod_distances.split(',').map(|p| p.trim().parse()).collect::<Result<_, _>>()?;
+                    if v.len() != 3 {
+                        bail!("--lod-distances needs three values");
+                    }
+                    [v[0], v[1], v[2]]
+                },
                 format: if format == "usda" { usd::LayerFormat::Usda } else { usd::LayerFormat::Usdc },
                 texture_scale,
                 command_line: std::env::args().collect::<Vec<_>>().join(" "),

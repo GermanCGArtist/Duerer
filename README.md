@@ -1,4 +1,4 @@
-# Dürer v0.1.7
+# Dürer v0.1.8
 
 Fast, multithreaded CLI that exports Minecraft Java worlds (1.18+, tested with 26.1.2 /
 DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) for Blender (Cycles).
@@ -8,10 +8,10 @@ DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) f
 Requires Rust ≥ 1.96 (openusd's MSRV; tested with cargo 1.99.1).
 
 ```bash
-cd Versions/v0.1.7
+cd Versions/v0.1.8
 cargo build --release
 cp target/release/duerer bin/
-cargo test --release          # 44 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
+cargo test --release          # 46 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
 ```
 
 `bin/duerer` is the built binary of this version (macOS arm64). You can delete `target/` to
@@ -24,7 +24,8 @@ duerer info <world-dir>
 duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x1,z1,x2,z2]
               [--dimension overworld|the_nether|the_end|ns:id] [--threads N]
               [--client-jar <jar>] [--no-textures] [--no-cave-cull] [--no-wall-seeds]
-              [--open-edges] [--water-opacity F] [--format usdc|usda] [--no-greedy] [--no-biome-tint] [--biome-blend R] [--tint-step S] [--light-strength K] [--no-emission] [--texture-scale N]
+              [--open-edges] [--water-opacity F] [--format usdc|usda] [--no-greedy] [--no-biome-tint] [--biome-blend R] [--tint-step S] [--light-strength K] [--no-emission]
+              [--lod] [--lod-center=x,z] [--lod-distances d1,d2,d3] [--texture-scale N]
 ```
 
 * `--region` is a **block** box (inclusive) in x/z. Use `=` for negative values:
@@ -74,6 +75,13 @@ duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x
   × level/15, with a boost of up to 30× for small glowing areas. Implemented with UsdUVTexture `scale` on
   an `_emit.png` texture; Blender 5.3 turns that into a multiply node. Night scenes: `blender_render.py …
   night=0.03 exposure=1.5`.
+* **LODs (since v0.1.8, opt-in with `--lod`):** every chunk layer gets a USD variant set `lod` with
+  `full`, `lod1`, `lod2`, `lod3` (the chunk re-voxelised at 2×, 4×, 8× blocks per cell, real textures at one
+  tile per block, culled and greedy-merged, clamped to the export box). `lod_selection.usda` (a sublayer of
+  `world.usda`) picks a variant per chunk from the distance between the chunk centre and `--lod-center`
+  (default: centre of `--region`): closer than d1 → full, d2 → lod1, d3 → lod2, beyond → lod3 (defaults
+  128,256,512 blocks). Change a chunk's level by editing that file or switching the variant in usdview.
+  Thin features (panes, fences, plants, single blocks) disappear at coarse levels by design.
 * `--texture-scale 8` writes nearest-neighbour upscaled PNGs, so renderers that filter linearly
   stay crisp. Alternatively set Image Texture interpolation to *Closest* in Blender
   (`tools/blender_render.py` does that).

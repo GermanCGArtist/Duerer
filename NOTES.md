@@ -1,4 +1,4 @@
-# Dürer v0.1.7 – Notes
+# Dürer v0.1.8 – Notes
 
 (Earlier notes carried over; version additions at the end.)
 
@@ -390,3 +390,38 @@ the server's torch-lit city, glowing tower interiors through stained glass, lava
   per vertical slab, or seeding from the heightmap, is the next CPU win.
 * Blender's import (~14.6 s) is dominated by creating ~32 k objects (one mesh per material per chunk).
   Fewer, larger meshes (e.g. per region and material) would help Blender more than any further writer work.
+
+## v0.1.8 additions (2026-11-04): LODs
+
+### Design (picked the simpler options, flagged in the report)
+* **USD variant sets** on each chunk prim (`lod = full | lod1 | lod2 | lod3`) instead of separate LOD
+  files: one layer per chunk stays the unit for incremental export, and every USD tool can switch.
+* **Selection in a sublayer** (`lod_selection.usda`, overs only for non-full chunks). Opinions in the root
+  layer stack beat the chunk layers' default (`full`), so one small file controls the whole scene. Blender
+  imports exactly the selected variants.
+* **Re-voxelisation** at 2/4/8: a cell is filled if ≥ 3/8 of its in-box blocks are structural (some full
+  side) or fluid; solid vs fluid by majority; representative = most common block of the topmost solid
+  layer; per-direction materials from that block's largest quad facing the direction (tints and emission
+  kept). Faces culled against opaque coarse neighbours and coarse cave visibility, greedy-merged; UVs × f;
+  geometry clamped to the export box (bbox stays exact).
+* Openusd variant data layout (probed): prim fields `variantSetNames` (prepended StringListOp),
+  `variantSetChildren`, `variantSelection`; spec `/c{lod=}` (VariantSet, `variantChildren`); specs
+  `/c{lod=full}` (Variant, `primChildren`); meshes at `/c{lod=full}<name>`. Text and data writers are
+  unit-tested equal for the variant layout too. Without `--lod` the output is unchanged.
+
+### Results (r.-1.-1, centre -240,-144, distances 128/256/512)
+| | full | lod1 | lod2 | lod3 |
+|---|---|---|---|---|
+| quads (whole region) | 2 107 710 | 310 991 | 75 180 | 12 175 |
+| chunks selected | 208 | 464 | 352 | 0 |
+
+* Selected scene in Blender: 703 966 polygons (−67 %), 21 509 objects (was 32 641), import 13.2 s.
+* Disk: chunk layers 77 → 112 MB (+45 %, all four levels stored).
+* Export time 1.5 s → 6.8 s (14 threads): LOD classification re-reads f³ blocks per coarse cell for three
+  factors. Next: build lod2/lod3 from lod1's coarse grid instead of from blocks (TODO in lod.rs).
+* Validation 0 errors, bbox exact.
+
+### Not done
+* Point LOD (one point per surface column) for very distant chunks (TODO(lod-points)).
+* LOD transitions are hard edges between chunks of different levels (small cracks/steps at the border are
+  possible where coarse cells fill differently).
