@@ -34,6 +34,8 @@ pub enum MatKind {
     Translucent,
     Water,
     Lava,
+    /// Cutout + emissive (glowing sign text).
+    Glow,
 }
 
 #[derive(Clone, Debug)]
@@ -173,7 +175,14 @@ impl Materials {
         match force {
             Some(MatKind::Water) => name_base = format!("water_{name_base}"),
             Some(MatKind::Lava) => name_base = format!("lava_{name_base}"),
+            Some(MatKind::Glow) => name_base = format!("glow_{name_base}"),
             _ => {}
+        }
+        // Layer stacks (banners with many patterns) can exceed filename limits: shorten + hash.
+        if name_base.len() > 64 {
+            let h = name_base.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+            let cut: String = name_base.chars().take(48).collect();
+            name_base = format!("{cut}_h{:08x}", h as u32);
         }
         let name = self.unique_name(&name_base);
         let id = self.list.len() as u32;

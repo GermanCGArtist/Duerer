@@ -106,6 +106,13 @@ if "cam" in opts:
     cam_data.lens = float(opts.get("lens", 35))
     cam.location = mc(opts["cam"])
     look_at(cam, mc(opts["target"]))
+    if "lamp" in opts:  # point light at the camera, for enclosed interiors (no block lights yet)
+        ld = bpy.data.lights.new("Lamp", "POINT")
+        ld.energy = float(opts["lamp"])
+        ld.shadow_soft_size = 0.2
+        lo = bpy.data.objects.new("Lamp", ld)
+        scene.collection.objects.link(lo)
+        lo.location = cam.location
     scene.render.filepath = f"{out_dir}/{opts.get('name', 'render_closeup')}.png"
     bpy.ops.render.render(write_still=True)
     with open(f"{out_dir}/blender_report_{opts.get('name', 'closeup')}.json", "w") as f:

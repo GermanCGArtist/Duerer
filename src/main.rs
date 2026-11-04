@@ -1,10 +1,13 @@
+#![recursion_limit = "256"]
 //! Dürer – Minecraft Java (1.18+) → OpenUSD exporter.
 
 mod anvil;
 mod assets;
+mod bentity;
 mod biome;
 mod entity;
 mod export;
+mod font;
 mod greedy;
 mod mesh;
 mod model;

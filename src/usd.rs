@@ -231,6 +231,9 @@ pub fn write_materials(path: &Path, mats: &[Material], water_opacity: f32) -> Re
             (MatKind::Water, _) => {
                 let _ = writeln!(s, "                float inputs:opacity = {water_opacity}");
             }
+            (MatKind::Glow, Some(_)) => {
+                let _ = writeln!(s, "                float inputs:opacity.connect = <{base}/Texture.outputs:a>\n                float inputs:opacityThreshold = 0.5\n                color3f inputs:emissiveColor.connect = <{base}/Texture.outputs:rgb>");
+            }
             (MatKind::Lava, Some(_)) => {
                 let _ = writeln!(s, "                color3f inputs:emissiveColor.connect = <{base}/Texture.outputs:rgb>");
             }

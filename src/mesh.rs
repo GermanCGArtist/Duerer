@@ -285,6 +285,9 @@ pub struct Clip {
 
 pub const FLUID_TOP: f32 = 14.0 / 16.0;
 
+/// NBT-dependent geometry of one block entity (world block position, material, block-local quads).
+pub type Placed = ([i32; 3], u32, Vec<crate::bentity::QuadUv>);
+
 /// Biome tint lookup for meshing: per-biome colours, the materials created for each
 /// (template, colour), blend radius and quantisation step.
 pub struct TintCtx<'a> {
@@ -323,7 +326,7 @@ pub fn collect_tints(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Optio
 /// `closed`: treat everything outside the clip box and below the world as visible air, so the
 /// export gets solid side walls (cross-sections) and a bedrock floor instead of open cuts.
 #[allow(clippy::too_many_arguments)]
-pub fn mesh_chunk(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Option<Clip>, cave_cull: bool, closed: bool, greedy: bool, tints: Option<&TintCtx>) -> BTreeMap<u32, MeshBuf> {
+pub fn mesh_chunk(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Option<Clip>, cave_cull: bool, closed: bool, greedy: bool, tints: Option<&TintCtx>, extras: &[Placed]) -> BTreeMap<u32, MeshBuf> {
     let mut out: BTreeMap<u32, MeshBuf> = BTreeMap::new();
     let mut gm = crate::greedy::Greedy::default();
     let cell = |x: i32, y: i32, z: i32| -> Cell {
@@ -478,6 +481,31 @@ pub fn mesh_chunk(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Option<C
             }
         }
     }
+    for (p, mat, quads) in extras {
+        let [wx, wy, wz] = *p;
+        if let Some(c) = clip {
+            if wx < c.x1 || wx > c.x2 || wz < c.z1 || wz > c.z2 {
+                continue;
+            }
+        }
+        if cave_cull {
+            if let Cell::Block(_, false) = tile.cell(wx, wy, wz) {
+                continue;
+            }
+        }
+        let o = [(wx - cx * 16) as f32, wy as f32, (wz - cz * 16) as f32];
+        for (pos, uv) in quads {
+            let pos = pos.map(|v| [v[0] + o[0], v[1] + o[1], v[2] + o[2]]);
+            let e1 = [pos[1][0] - pos[0][0], pos[1][1] - pos[0][1], pos[1][2] - pos[0][2]];
+            let e2 = [pos[3][0] - pos[0][0], pos[3][1] - pos[0][1], pos[3][2] - pos[0][2]];
+            let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            if l < 1e-12 {
+                continue;
+            }
+            out.entry(*mat).or_default().add(pos, *uv, [n[0] / l, n[1] / l, n[2] / l]);
+        }
+    }
     gm.flush(&mut out);
     out
 }
@@ -535,8 +563,8 @@ mod tests {
             t.blocks[i] = 1;
         }
         t.mark_all_visible();
-        let a = mesh_chunk(&t, &baked, 0, 0, None, false, false, false, None);
-        let b = mesh_chunk(&t, &baked, 1, 0, None, false, false, false, None);
+        let a = mesh_chunk(&t, &baked, 0, 0, None, false, false, false, None, &[]);
+        let b = mesh_chunk(&t, &baked, 1, 0, None, false, false, false, None, &[]);
         // Each block loses exactly the face shared across the border.
         assert_eq!(quads(&a), 5);
         assert_eq!(quads(&b), 5);
@@ -557,8 +585,8 @@ mod tests {
         let j = t.idx(16, 3, 0);
         t.blocks[j] = 1;
         t.mark_all_visible();
-        assert_eq!(quads(&mesh_chunk(&t, &baked, 31, 0, None, false, false, false, None)), 5);
-        assert_eq!(quads(&mesh_chunk(&t, &baked, 32, 0, None, false, false, false, None)), 5);
+        assert_eq!(quads(&mesh_chunk(&t, &baked, 31, 0, None, false, false, false, None, &[])), 5);
+        assert_eq!(quads(&mesh_chunk(&t, &baked, 32, 0, None, false, false, false, None, &[])), 5);
     }
 
     #[test]
@@ -571,7 +599,7 @@ mod tests {
         t.blocks[b] = 2; // leaves-like
         t.mark_all_visible();
         // stone: 6 faces (leaves don't hide it); leaves: 5 (west face hidden by stone).
-        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false, false, false, None)), 11);
+        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false, false, false, None, &[])), 11);
     }
 
     #[test]
@@ -581,7 +609,7 @@ mod tests {
         let i = t.idx(0, 0, 0);
         t.blocks[i] = 1;
         t.mark_all_visible();
-        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false, false, false, None)), 5);
+        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false, false, false, None, &[])), 5);
     }
 
     #[test]
@@ -592,7 +620,7 @@ mod tests {
         let i = t.idx(15, 2, 2);
         t.blocks[i] = 1;
         t.mark_all_visible();
-        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false, false, false, None)), 6);
+        assert_eq!(quads(&mesh_chunk(&t, &baked, 0, 0, None, false, false, false, None, &[])), 6);
     }
 
     /// A sealed air pocket inside solid stone produces no faces with cave culling.
@@ -615,11 +643,11 @@ mod tests {
         }
         let opaque: Vec<bool> = baked.iter().map(|b| b.opaque).collect();
         t.flood(&opaque, false, None);
-        let m = mesh_chunk(&t, &baked, 1, 1, None, true, false, false, None);
+        let m = mesh_chunk(&t, &baked, 1, 1, None, true, false, false, None, &[]);
         // Only the top surface of the middle chunk remains: 16*16 faces.
         assert_eq!(quads(&m), 256);
         // Without cave culling the pocket walls appear.
-        let m2 = mesh_chunk(&t, &baked, 1, 1, None, false, false, false, None);
+        let m2 = mesh_chunk(&t, &baked, 1, 1, None, false, false, false, None, &[]);
         assert!(quads(&m2) > 256);
     }
 
@@ -632,7 +660,7 @@ mod tests {
             t.blocks[i] = 1;
         }
         t.mark_all_visible();
-        let m = mesh_chunk(&t, &baked, 0, 0, Some(Clip { x1: 4, z1: 0, x2: 7, z2: 0 }), false, false, false, None);
+        let m = mesh_chunk(&t, &baked, 0, 0, Some(Clip { x1: 4, z1: 0, x2: 7, z2: 0 }), false, false, false, None, &[]);
         let (lo, hi) = m[&1].extent();
         assert_eq!((lo[0], hi[0]), (4.0, 8.0));
     }
@@ -654,9 +682,9 @@ mod tests {
         let opaque: Vec<bool> = baked.iter().map(|b| b.opaque).collect();
         let clip = Clip { x1: 4, z1: 4, x2: 7, z2: 7 };
         t.flood(&opaque, false, Some(clip));
-        let open = mesh_chunk(&t, &baked, 0, 0, Some(clip), true, false, false, None);
+        let open = mesh_chunk(&t, &baked, 0, 0, Some(clip), true, false, false, None, &[]);
         assert_eq!(quads(&open), 16); // top only
-        let closed = mesh_chunk(&t, &baked, 0, 0, Some(clip), true, true, false, None);
+        let closed = mesh_chunk(&t, &baked, 0, 0, Some(clip), true, true, false, None, &[]);
         // top 16 + bottom 16 + 4 sides * 4 wide * 4 high
         assert_eq!(quads(&closed), 16 + 16 + 64);
         let (lo, hi) = closed[&1].extent();
@@ -708,9 +736,9 @@ mod tests {
         }
         t.mark_all_visible();
         let clip = Clip { x1: 4, z1: 4, x2: 7, z2: 7 };
-        let open = mesh_chunk(&t, &baked, 0, 0, Some(clip), false, false, false, None);
+        let open = mesh_chunk(&t, &baked, 0, 0, Some(clip), false, false, false, None, &[]);
         assert_eq!(open[&7].quads, 16); // water top only
-        let closed = mesh_chunk(&t, &baked, 0, 0, Some(clip), false, true, false, None);
+        let closed = mesh_chunk(&t, &baked, 0, 0, Some(clip), false, true, false, None, &[]);
         assert_eq!(closed[&7].quads, 16 + 16); // top + 4 sides * 4
     }
 
@@ -725,9 +753,9 @@ mod tests {
             }
         }
         t.mark_all_visible();
-        let plain = mesh_chunk(&t, &baked, 0, 0, None, false, false, false, None);
+        let plain = mesh_chunk(&t, &baked, 0, 0, None, false, false, false, None, &[]);
         assert_eq!(quads(&plain), 256 * 2 + 64);
-        let g = mesh_chunk(&t, &baked, 0, 0, None, false, false, true, None);
+        let g = mesh_chunk(&t, &baked, 0, 0, None, false, false, true, None, &[]);
         assert_eq!(quads(&g), 6);
         let (lo, hi) = g[&1].extent();
         assert_eq!((lo, hi), ([0.0, 5.0, 0.0], [16.0, 6.0, 16.0]));
@@ -765,7 +793,7 @@ mod tests {
         let i = t.idx(3, 5, 3);
         t.blocks[i] = 2; // different block type on top
         t.mark_all_visible();
-        let m = mesh_chunk(&t, &baked, 0, 0, None, false, false, false, None);
+        let m = mesh_chunk(&t, &baked, 0, 0, None, false, false, false, None, &[]);
         // 4 posts x 4 sides; caps: bottom of y=2, top of y=4 and bottom of y=5 (different type
         // and translucent, so both stay), top of y=5. Inner y2|y3 and y3|y4 pairs are gone.
         assert_eq!(m[&3].quads, 16 + 4);

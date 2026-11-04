@@ -1,4 +1,4 @@
-# Dürer v0.1.4 – Notes
+# Dürer v0.1.5 – Notes
 
 (Earlier notes carried over; version additions at the end.)
 
@@ -278,3 +278,41 @@ byte-identical between 1 and 14 threads (only the recorded command line in world
 | export, 14 threads / 1 thread | 1.99 s / 7.4 s | 2.20 s / 9.0 s |
 | states without geometry | 21 (incl. all glass) | 0 |
 | Blender import | 12.4 s | 14.7 s |
+
+## v0.1.5 additions (2026-11-04): sign text and banner patterns
+
+### Data in this world
+* 26.x stores sign lines as plain NBT strings in `front_text/back_text.messages` (+ `color`,
+  `has_glowing_text`). Older JSON-string and NBT-compound text components are also handled.
+  4 region files around spawn hold 178 signs with text, German with umlauts included.
+* Banner `patterns`: list of `{pattern: "minecraft:rhombus", color: "cyan"}` (an inline compound with
+  `asset_id` is accepted too). The banners here use the 8-layer ominous-banner pattern.
+
+### How
+* `font.rs`: loads `assets/minecraft/font/default.json` with its `reference` chain; `bitmap` providers
+  (ascii, accented, nonlatin_european) and `space` advances, glyph metrics like the game's BitmapProvider
+  (advance = round(used px × scale) + 1). The unihex (unifont) provider is not supported.
+* `bentity.rs`: per block entity, during meshing (geometry depends on NBT, not on the block state):
+  * sign text: one quad per glyph, placed with SignRenderer's transforms (line height 10, centred,
+    0.0467 in front of the board, back text rotated 180°, none on the back of wall signs). Colour =
+    dye text colour × 0.4; glowing → `MatKind::Glow` (cutout + emissive), black glowing → #F0EBCC.
+  * banner flag: layers banner_base + base(dye) + every pattern (tinted) composited into one texture.
+    The pole and bar stay per-state geometry.
+* Materials for extras are created in a sequential pre-pass per tile (like tints), so meshing stays
+  parallel and deterministic.
+
+### Bugs found by the tests
+* An 8-pattern banner made a 10-layer material name longer than 255 characters → "File name too long". Names over
+  64 characters are now shortened and suffixed with an FNV hash (`export/v0.1.5_20261104-1101_banners` is the
+  failed run, kept with a note).
+* The first sign picked for a close-up ("Folgt doch mal … drück F3+T") turned out to be **walled in** in
+  the world itself (cobbled deepslate directly in front). The export was right.
+
+### Lighting note
+Enclosed rooms render black in Cycles: light-emitting blocks (torches, lanterns, glowstone, sea
+lanterns…) are not emissive yet, so only the sun lights the scene. `blender_render.py lamp=W` adds a
+camera light for checks. Emissive block lights are a good next step.
+
+### Results (r.-1.-1)
+2 107 710 faces (+707 glyph quads), 487 materials, 77.2 MB, 2.03 s on 14 threads, 711 glyphs, 0 missing
+characters, 0 states without geometry; output byte-identical for 1 vs 14 threads. 42 unit tests.

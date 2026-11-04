@@ -199,8 +199,26 @@ const COLORS: &[(&str, u32)] = &[
     ("black", 0x1D1D21),
 ];
 
-fn color_prefix(n: &str) -> Option<(&'static str, u32)> {
+pub fn color_prefix(n: &str) -> Option<(&'static str, u32)> {
     COLORS.iter().find(|(c, _)| n.starts_with(&format!("{c}_"))).copied()
+}
+
+fn banner_pose(s: &BlockState) -> Pose {
+    let k = 2.0 / 3.0;
+    let face = |f: &str| y_rot(f);
+    if s.short_name().ends_with("_wall_banner") {
+        Pose::id().tr(0.5, -0.16666667, 0.5).ry(-face(s.prop("facing").unwrap_or("south"))).tr(0.0, -0.3125, -0.4375).sc(k, -k, -k)
+    } else {
+        Pose::id().tr(0.5, 0.5, 0.5).ry(-s.prop("rotation").and_then(|r| r.parse::<f32>().ok()).unwrap_or(0.0) * 22.5).sc(k, -k, -k)
+    }
+}
+
+/// The banner flag cloth (layers are filled in from NBT by bentity.rs).
+pub fn banner_flag_part(s: &BlockState) -> Option<Part> {
+    if !s.short_name().ends_with("_banner") {
+        return None;
+    }
+    Some(Part { layers: vec![], tex_size: [64.0, 64.0], cubes: vec![cube(0.0, 0.0, [-10.0, 0.0, -2.0], [20.0, 40.0, 1.0], [0.0, -32.0, 0.0])], pose: banner_pose(s) })
 }
 
 /// Geometry for block-entity blocks. None if the block is not handled.
@@ -329,27 +347,15 @@ pub fn geometry(s: &BlockState) -> Option<Vec<Part>> {
         return Some(vec![Part { layers: tex(t), tex_size: [64.0, th], cubes, pose }]);
     }
 
-    // ---- banners (BannerRenderer), base colour only ----
-    let banner_wall = n.ends_with("_wall_banner");
+    // ---- banners (BannerRenderer): pole and bar; the flag depends on NBT (bentity.rs) ----
     if n.ends_with("_banner") {
-        let (_, dye) = color_prefix(n)?;
-        let k = 2.0 / 3.0;
-        let pose = if banner_wall {
-            Pose::id().tr(0.5, -0.16666667, 0.5).ry(-y_rot(prop("facing"))).tr(0.0, -0.3125, -0.4375).sc(k, -k, -k)
-        } else {
-            Pose::id().tr(0.5, 0.5, 0.5).ry(-prop("rotation").parse::<f32>().unwrap_or(0.0) * 22.5).sc(k, -k, -k)
-        };
-        let base = vec![Layer { tex: "minecraft:entity/banner/banner_base".into(), tint: None }];
-        let mut flag_layers = base.clone();
-        flag_layers.push(Layer { tex: "minecraft:entity/banner/base".into(), tint: Some(crate::biome::rgb(dye)) });
+        color_prefix(n)?;
+        let pose = banner_pose(s);
         let mut sticks = vec![cube(0.0, 42.0, [-10.0, -32.0, -1.0], [20.0, 2.0, 2.0], [0.0; 3])];
-        if !banner_wall {
+        if !n.ends_with("_wall_banner") {
             sticks.push(cube(44.0, 0.0, [-1.0, -30.0, -1.0], [2.0, 42.0, 2.0], [0.0; 3]));
         }
-        return Some(vec![
-            Part { layers: base, tex_size: [64.0, 64.0], cubes: sticks, pose },
-            Part { layers: flag_layers, tex_size: [64.0, 64.0], cubes: vec![cube(0.0, 0.0, [-10.0, 0.0, -2.0], [20.0, 40.0, 1.0], [0.0, -32.0, 0.0])], pose },
-        ]);
+        return Some(vec![Part { layers: vec![Layer { tex: "minecraft:entity/banner/banner_base".into(), tint: None }], tex_size: [64.0, 64.0], cubes: sticks, pose }]);
     }
     None
 }
@@ -422,7 +428,9 @@ mod tests {
         let (lo, hi) = bounds(&geometry(&st("player_head", &[("rotation", "0")])).unwrap());
         assert!((hi[1] - 8.25 / 16.0).abs() < 1e-3 && (lo[0] - 3.75 / 16.0).abs() < 1e-3, "{lo:?} {hi:?}");
         let (lo, hi) = bounds(&geometry(&st("white_banner", &[("rotation", "0")])).unwrap());
-        assert!(lo[1] > -0.01 && hi[1] > 1.7 && hi[1] < 1.9, "standing banner ~1.8 blocks: {lo:?} {hi:?}");
+        assert!(lo[1] > -0.01 && hi[1] > 1.7 && hi[1] < 1.9, "standing banner pole+bar ~1.8 blocks: {lo:?} {hi:?}");
+        let flag = banner_flag_part(&st("white_banner", &[("rotation", "0")])).unwrap();
+        assert_eq!(part_quads(&flag).len(), 6);
         assert!(geometry(&st("stone", &[])).is_none());
     }
 }

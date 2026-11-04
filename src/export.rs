@@ -142,6 +142,9 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
     let mut biome_colors: Vec<[[u8; 3]; 4]> = Vec::new();
     let mut tint_map: HashMap<(u32, [u8; 3]), u32> = HashMap::new();
     let tinting = o.biome_tint && !assets.is_empty();
+    let font = (!assets.is_empty()).then(|| crate::font::Font::load(&assets, "minecraft:default"));
+    let mut extra_map: HashMap<(Vec<crate::textures::Layer>, Option<crate::textures::MatKind>), u32> = HashMap::new();
+    let (mut sign_glyphs, mut missing_glyphs, mut extra_count) = (0usize, 0usize, 0usize);
     let mut tm = Timers::default();
     let mut region_layers = Vec::new();
     let (mut n_loaded, mut n_exported, mut n_empty, mut n_partial) = (0usize, 0usize, 0usize, 0usize);
@@ -257,6 +260,52 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
             }
         }
         tm.tint += t.elapsed().as_secs_f64();
+        // ---- block-entity extras (sign text, banner patterns): geometry + materials ----
+        let placed: Vec<Vec<crate::mesh::Placed>> = if assets.is_empty() {
+            vec![Vec::new(); to_mesh.len()]
+        } else {
+            let states = reg.snapshot();
+            let per_chunk: Vec<(Vec<([i32; 3], Vec<crate::bentity::Extra>)>, usize, usize)> = to_mesh
+                .par_iter()
+                .map(|c| {
+                    let mut st = crate::bentity::Stats { glyphs: 0, missing: 0 };
+                    let mut v = Vec::new();
+                    for t in &c.block_entity_tags {
+                        let (Some(x), Some(y), Some(z)) = (t.get("x").and_then(|v| v.as_i32()), t.get("y").and_then(|v| v.as_i32()), t.get("z").and_then(|v| v.as_i32())) else { continue };
+                        if let crate::mesh::Cell::Block(id, _) = tile.cell(x, y, z) {
+                            let ex = crate::bentity::extras(&states[id as usize], t, font.as_ref(), &mut st);
+                            if !ex.is_empty() {
+                                v.push(([x, y, z], ex));
+                            }
+                        }
+                    }
+                    (v, st.glyphs, st.missing)
+                })
+                .collect();
+            let mut placed = Vec::with_capacity(per_chunk.len());
+            for (v, g, m) in per_chunk {
+                sign_glyphs += g;
+                missing_glyphs += m;
+                let mut p = Vec::new();
+                for (pos, exs) in v {
+                    for e in exs {
+                        extra_count += 1;
+                        let key = (e.layers, e.kind);
+                        let id = match extra_map.get(&key) {
+                            Some(&id) => id,
+                            None => {
+                                let id = baker.mats.get(&assets, &key.0, key.1)?;
+                                extra_map.insert(key, id);
+                                id
+                            }
+                        };
+                        p.push((pos, id, e.quads));
+                    }
+                }
+                placed.push(p);
+            }
+            placed
+        };
         let tint_ctx = TintCtx { colors: &biome_colors, map: &tint_map, radius: o.biome_blend, step: o.tint_step };
         let tints = tinting.then_some(&tint_ctx);
         let t = Instant::now();
@@ -269,8 +318,9 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         let greedy = o.greedy;
         let results: Vec<Result<Option<(i32, i32, usize, u64, f32, f32)>>> = to_mesh
             .par_iter()
-            .map(|c| {
-                let meshes = mesh_chunk(&tile, &baked, c.cx, c.cz, clip, cave, closed, greedy, tints);
+            .zip(placed.par_iter())
+            .map(|(c, extras)| {
+                let meshes = mesh_chunk(&tile, &baked, c.cx, c.cz, clip, cave, closed, greedy, tints, extras);
                 let list: Vec<_> = meshes.iter().filter(|(_, m)| m.quads > 0).map(|(id, m)| (&mats_list[*id as usize], m)).collect();
                 if list.is_empty() {
                     return Ok(None);
@@ -376,6 +426,10 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         "tint_step": o.tint_step,
         "biomes_seen": reg.biome_names().len().saturating_sub(1),
         "tint_materials": tint_map.len(),
+        "block_entity_extras": extra_count,
+        "sign_glyphs": sign_glyphs,
+        "missing_glyphs": missing_glyphs,
+        "extra_materials": extra_map.len(),
         "seconds": {
             "total": elapsed,
             "load": tm.load, "bake": tm.bake, "tint": tm.tint, "tile": tm.tile, "flood": tm.flood, "mesh_write": tm.mesh_write

@@ -1,5 +1,14 @@
 # Dürer changelog
 
+## v0.1.5 (2026-11-04)
+
+* **Sign text** from block-entity NBT: Minecraft bitmap font (incl. umlauts and ©), the game's layout and colours,
+  back sides, glowing text as an emissive material.
+* **Banner patterns** from NBT: all layers with their dye colours composited onto the flag.
+* Fix: very long layer-stack material names (many banner patterns) exceeded the filename limit;
+  they are now shortened with a hash.
+* `blender_render.py`: `lamp=W` for enclosed interiors. 42 tests.
+
 ## v0.1.4 (2026-11-04)
 
 * **Fix: glass, stained glass, panes and redstone dust had no geometry.** 26.x model JSON uses

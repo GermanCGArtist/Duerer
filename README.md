@@ -1,4 +1,4 @@
-# Dürer v0.1.4
+# Dürer v0.1.5
 
 Fast, multithreaded CLI that exports Minecraft Java worlds (1.18+, tested with 26.1.2 /
 DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) for Blender (Cycles).
@@ -8,10 +8,10 @@ DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) f
 Requires Rust ≥ 1.96 (openusd's MSRV; tested with cargo 1.99.1).
 
 ```bash
-cd Versions/v0.1.4
+cd Versions/v0.1.5
 cargo build --release
 cp target/release/duerer bin/
-cargo test --release          # 36 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
+cargo test --release          # 42 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
 ```
 
 `bin/duerer` is the built binary of this version (macOS arm64). You can delete `target/` to
@@ -59,8 +59,12 @@ duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x
   `--no-biome-tint` uses plains colours everywhere.
 * **Block entities (since v0.1.4):** chests (normal, trapped, ender, copper; single/double), standing and
   wall signs, beds, shulker boxes, mob/player heads, and standing/wall banners are built from the game's
-  entity models and entity textures. Not yet: sign text, banner patterns, player skins (Steve is used),
-  hanging signs, decorated pots, bells, conduits, lectern/enchanting books.
+  entity models and entity textures.
+* **Sign text and banner patterns (since v0.1.5)** come from the block-entity NBT. Text is drawn in the
+  game's bitmap font (ascii, accented, non-Latin European pages, so umlauts and © work), laid out like the
+  game (4 lines, centred, dye colour darkened ×0.4, glowing text → emissive). Banners stack every
+  pattern layer with its dye colour. Not yet: player skins (Steve is used), hanging signs, decorated pots,
+  bells, conduits, lectern/enchanting books, unifont-only characters (CJK).
 * `--texture-scale 8` writes nearest-neighbour upscaled PNGs, so renderers that filter linearly
   stay crisp. Alternatively set Image Texture interpolation to *Closest* in Blender
   (`tools/blender_render.py` does that).
@@ -98,7 +102,8 @@ Blender loads everything anyway. Payloads are a one-line change later.
 * `tools/compare_area.py <a/world.usda> <b/world.usda>`: total surface area per (material,
   face direction). Greedy and non-greedy exports of the same area must match exactly.
 * `tools/blender_render.py`: headless Blender import plus Cycles renders (oblique + top-down; optional
-  close-up with `cam=x,y,z target=x,y,z [lens=mm] [name=file]` in Minecraft coordinates):
+  close-up with `cam=x,y,z target=x,y,z [lens=mm] [lamp=W] [name=file]` in Minecraft coordinates;
+  `lamp` adds a point light at the camera for enclosed interiors):
   `"/Applications/Blender 5.app/Contents/MacOS/Blender" -b --factory-startup -P tools/blender_render.py -- <world.usda> <out-dir> [samples] [res]`
 
 ## What is exported
