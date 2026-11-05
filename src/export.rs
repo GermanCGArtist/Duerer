@@ -45,6 +45,10 @@ pub struct Options {
     pub lod_distances: [f32; 3],
     pub texture_scale: u32,
     pub command_line: String,
+    /// Write the real-time viewer cache (`viewer_cache/`, see vcache.rs). Implies LOD meshes.
+    pub viewer_cache: bool,
+    /// Only the viewer cache (and textures): no USD layers.
+    pub cache_only: bool,
 }
 
 /// Non-empty meshes of a chunk with their materials, sorted by material name.
@@ -174,6 +178,9 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
     let lod_center = o.lod_center.unwrap_or_else(|| o.region.map(|c| ((c.x1 + c.x2) / 2, (c.z1 + c.z2) / 2)).unwrap_or((0, 0)));
     let (mut n_loaded, mut n_exported, mut n_empty, mut n_partial) = (0usize, 0usize, 0usize, 0usize);
     let n_errors = AtomicUsize::new(0);
+    let usd_out = !o.cache_only;
+    let mut vw = if o.viewer_cache { Some(crate::vcache::Writer::new(&o.out)?) } else { None };
+    let want_cells = vw.is_some();
     let (mut total_quads, mut total_bytes) = (0usize, 0u64);
     let mut block_entities = 0usize;
     let mut chunks_requested = 0usize;
@@ -345,7 +352,8 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         let lod_keys: Vec<String> = if lm.is_empty() { Vec::new() } else { reg.snapshot().iter().take(baked.len()).map(|s| s.key()).collect() };
         let lod_ctx = (!lm.is_empty()).then(|| crate::lod::LodCtx::new(&tile, &baked, &baker.mats, &lm, &lod_keys));
         type Lods = (BTreeMap<u32, crate::mesh::MeshBuf>, Vec<BTreeMap<u32, crate::mesh::MeshBuf>>);
-        type Done = (i32, i32, usize, u64, f32, f32, [usize; 3], usize, Option<Lods>);
+        type Cells = Option<(i32, Vec<crate::vcache::VCell>)>;
+        type Done = (i32, i32, usize, u64, f32, f32, [usize; 3], usize, Option<Lods>, Cells);
         let results: Vec<Result<Option<Done>>> = to_mesh
             .par_iter()
             .zip(placed.par_iter())
@@ -356,10 +364,20 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                 if sorted.is_empty() {
                     return Ok(None);
                 }
+                let mut cells = None;
                 let lods: Vec<BTreeMap<u32, crate::mesh::MeshBuf>> = if lm.is_empty() {
                     Vec::new()
                 } else {
-                    crate::lod::FACTORS.iter().map(|&f| crate::lod::mesh_chunk_lod(&tile, &baked, lod_ctx.as_ref().unwrap(), c.cx, c.cz, f, clip, cave, closed, tints)).collect()
+                    crate::lod::FACTORS
+                        .iter()
+                        .map(|&f| {
+                            let (m, c8) = crate::lod::mesh_chunk_lod_cells(&tile, &baked, lod_ctx.as_ref().unwrap(), c.cx, c.cz, f, clip, cave, closed, tints, want_cells && f == 8);
+                            if c8.is_some() {
+                                cells = c8;
+                            }
+                            m
+                        })
+                        .collect()
                 };
                 let mut lq = [0usize; 3];
                 for (i, l) in lods.iter().enumerate() {
@@ -379,12 +397,12 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                 if o.lod {
                     // LOD exports write one layer per tile after all chunks are meshed
                     drop(sorted);
-                    return Ok(Some((c.cx, c.cz, quads, 0, lo, hi, lq, sel, Some((meshes, lods)))));
+                    return Ok(Some((c.cx, c.cz, quads, 0, lo, hi, lq, sel, Some((meshes, lods)), cells)));
                 }
                 let path = out_dir.join("chunks").join(format!("c.{}.{}.{}", c.cx, c.cz, fmt.ext()));
                 let variants: Vec<usd::Variant> = vec![(crate::lod::NAMES[0], sorted)];
                 let bytes = usd::write_chunk_layer(&path, c.cx, c.cz, &variants, o.lod_distances, fmt)?;
-                Ok(Some((c.cx, c.cz, quads, bytes, lo, hi, lq, sel, None)))
+                Ok(Some((c.cx, c.cz, quads, bytes, lo, hi, lq, sel, None, cells)))
             })
             .collect();
         let mut refs = Vec::new();
@@ -393,7 +411,10 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         for r in results {
             match r? {
                 None => n_empty += 1,
-                Some((cx, cz, q, b, lo, hi, lq, sel, lods)) => {
+                Some((cx, cz, q, b, lo, hi, lq, sel, lods, cells)) => {
+                    if let (Some(w), Some((my, cs))) = (vw.as_mut(), cells) {
+                        w.add_chunk_cells(cx, cz, my, &cs);
+                    }
                     if let Some(l) = lods {
                         outs.push((cx, cz, lo.floor() as i32, hi.ceil() as i32, sel, l));
                     }
@@ -424,9 +445,32 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                 }
                 let groups: Vec<((i32, i32), Vec<usize>)> = groups.into_iter().collect();
                 n_tiles = groups.len();
+                // viewer cache: one blob per tile and level (0..3)
+                if let Some(w) = vw.as_mut() {
+                    let blobs: Vec<crate::vcache::Blob> = groups
+                        .par_iter()
+                        .flat_map_iter(|((tz, tx), idx)| {
+                            (0..4u32)
+                                .filter_map(|lv| {
+                                    let parts: Vec<(&BTreeMap<u32, crate::mesh::MeshBuf>, [f32; 3])> = idx
+                                        .iter()
+                                        .map(|&i| {
+                                            let c = &outs[i];
+                                            let m = if lv == 0 { &c.5 .0 } else { &c.5 .1[lv as usize - 1] };
+                                            (m, [((c.0 - tx * usd::TILE) * 16) as f32, 0.0, ((c.1 - tz * usd::TILE) * 16) as f32])
+                                        })
+                                        .collect();
+                                    crate::vcache::encode(lv, *tx, *tz, &parts, mats_list)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .collect();
+                    w.write_region(*rx, *rz, blobs)?;
+                }
                 // tile layers, in parallel
                 let written: Vec<Result<u64>> = groups
                     .par_iter()
+                    .filter(|_| usd_out)
                     .map(|((tz, tx), idx)| {
                         let chunks: Vec<(i32, i32, Vec<usd::Variant>)> = idx
                             .iter()
@@ -466,10 +510,12 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                     }
                 }
                 drop(outs);
-                total_bytes += usd::write_payload_region(&o.out.join("regions").join(&name), &entries)?;
+                if usd_out {
+                    total_bytes += usd::write_payload_region(&o.out.join("regions").join(&name), &entries)?;
+                }
                 let ov: Vec<usd::OverviewTile> = ov_tiles.iter().map(|t| (t.0, t.1, t.2, t.3, sorted_meshes(&t.4, &baker.mats.list))).collect();
                 overview_quads += ov.iter().flat_map(|t| t.4.iter()).map(|(_, m)| m.quads).sum::<usize>();
-                if !ov.is_empty() {
+                if !ov.is_empty() && usd_out {
                     let oname = format!("r.{rx}.{rz}.usdc");
                     total_bytes += usd::write_overview_layer(&o.out.join("overview").join(&oname), &ov)?;
                     overview_layers.push(format!("./overview/{oname}"));
@@ -496,6 +542,18 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
     }
 
     let mats = &baker.mats;
+    let vstats = match vw.take() {
+        Some(w) => {
+            let t = Instant::now();
+            let info = format!("duerer {} | {} | {} | {}", env!("CARGO_PKG_VERSION"), info.version_name.as_deref().unwrap_or("?"), o.dimension, o.command_line);
+            let mut v = w.finish(&mats.list, &o.out, &info)?;
+            v["finish_seconds"] = serde_json::json!(t.elapsed().as_secs_f64());
+            println!("viewer cache: {v}");
+            v
+        }
+        None => serde_json::Value::Null,
+    };
+    if usd_out {
     total_bytes += usd::write_materials(&o.out.join("materials.usda"), &mats.list, o.water_opacity, o.lod)?;
     total_bytes += usd::write_cycles_materials(&o.out.join("materials_cycles.usda"), &mats.list, o.water_opacity)?;
     {
@@ -539,6 +597,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         total_bytes += usd::write_streaming_world(&o.out.join("world.usda"), &custom, "./materials.usda", &region_keys, &overview_keys)?;
     } else {
         total_bytes += usd::write_ref_layer(&o.out.join("world.usda"), &root_refs, &custom)?;
+    }
     }
     let tex_bytes: u64 = std::fs::read_dir(o.out.join("textures"))?.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum();
 
@@ -599,6 +658,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         },
         "chunks_per_second": if elapsed > 0.0 { n_exported as f64 / elapsed } else { 0.0 },
         "peak_rss_mb": peak_rss_bytes() as f64 / (1u64 << 20) as f64,
+        "viewer_cache": vstats,
     });
     std::fs::write(o.out.join("export_stats.json"), serde_json::to_string_pretty(&stats)?)?;
     println!(

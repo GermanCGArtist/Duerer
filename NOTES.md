@@ -656,3 +656,109 @@ dragon_wall_head, end_portal, grass (legacy id), oxidized_copper_golem_statue, s
 Bottleneck now: the overview has one mesh per material per tile (429 k draw items); Storm's per-change
 cost and the frame time scale with it. Next step: colour-only overview (one mesh per tile, per-face
 displayColor from the material's average colour, ~15 k meshes, no textures needed at 8-block cells).
+
+## v0.2.0 (2026-11-05): real-time viewer (`viewer/`, wgpu + winit) and `--viewer-cache`
+
+Why: usdview + Storm with the streaming plugin reached ~7 fps on the whole world (v0.1.14: 20 s first frame,
+~2 s per tile load), because Storm's cost scales with prim count and every payload load rebuilds draw batches.
+v0.2.0 adds a dedicated rasteriser that reads a precomputed GPU cache; no USD at runtime.
+
+### Cache (`duerer export … --viewer-cache | --cache-only`, `src/vcache.rs`)
+
+* Per node and level one LZ4 blob of 20-byte vertices (u16 quantised position + u16 material id, snorm8 normal,
+  f32 uv), opaque/cutout quads first, then translucent/water → one draw call per node and pass, one `pread`
+  per node. Positions relative to the node origin (y origin −128, scale min(128, 32768/node size)).
+* Levels 0–3 = the existing full/lod1/lod2/lod3 chunk meshes merged per 8×8-chunk tile (128 blocks).
+  Levels 4–8 = coarse nodes of 256…4096 blocks, always 16×16 cells (16…256-block cells). Built by re-voxelising:
+  `lod::mesh_chunk_lod_cells` returns the lod3 (8-block) cells of each chunk (class, opaque, cave visibility,
+  resolved up/side/down materials incl. biome tints, water surface); each chunk becomes one 16-block column at
+  once (keeps memory at ~12 bytes per cell, 907 k columns for the world), then 2×2×2 merges per level with the
+  lod.rs rules (volume ≥ 3/8, wall = half the side covered, water surface, representative = most common top
+  material of the top layer). Coarse nodes are greedy-meshed; at node borders a 2-cell skirt below the column top
+  hides cracks against neighbours at other levels.
+* Files: `tiles/r.X.Z.bin` per region (all tiles × 4 levels; exFAT-friendly: 1 139 files for the world),
+  `coarse.bin`, `atlas.bin`, `manifest.json` (66 110 node rows for the world, parsed in 54 ms).
+* Texture atlas instead of a plain texture array: Metal allows 2 048 array layers, the world has 6 633
+  materials (tinted variants are separate textures). Every material is a 16 px tile in 1024 px pages of a 2D
+  array (4 096 tiles per page), 5 mips built per tile (alpha-weighted box filter), plus emission pages.
+  The shader picks the mip from the continuous UV derivatives, repeats per block with `fract(uv)` and uses
+  `textureLoad` (nearest texel, no bleeding across tiles, greedy faces keep their tiling).
+  Simplification: the 57 non-16 px textures (sign glyph/banner composites, 64–900 px) are resized to 16 px.
+
+| cache | 4096×4096 (`--region=-2304,-2176,1791,1919`) | whole overworld |
+|---|---|---|
+| chunks | 65 536 | 907 449 (175 709 not fully generated skipped) |
+| export (cache only, 14 threads) | **59 s**, peak RSS 2.5 GB | **797 s (13.3 min)**, 1 139 chunks/s, peak RSS 3.7 GB |
+| coarse levels + atlas + manifest | 0.13 s | 0.9 s |
+| size | 4.3 GB | **61 GB** (USD export v0.1.14: 127 GB) |
+| quads full / lod1 / lod2 / lod3 | 114.7 M / 25.7 M / 6.0 M / 1.35 M | 1 635 M / 374 M / 86.5 M / 18.9 M |
+| quads level 4 / 5 / 6 / 7 / 8 | 171 k / 38 k / 9.7 k / 1.8 k / 567 | 2.45 M / 526 k / 132 k / 28 k / 8.8 k |
+| nodes (non-empty) | 4 487 | 66 110 (39 roots at level 8) |
+
+(Run folders on the SSD: `/Volumes/T7_01/duerrer/v0.2.0_20261105-1019_4096x4096-cache`,
+`…/v0.2.0_20261105-1026_whole-world-cache`, each with run.log, bench JSONs and screenshots.)
+
+### Viewer (`viewer/src/main.rs`, `cache.rs`, `shader.wgsl`)
+
+* Quadtree from the level-8 roots down (fan-out 4 above level 3, 1 below); frustum culling per node box;
+  screen-space LOD: refine while `cell size × px per block(distance to box) > --px` (same metric as
+  `duerer_lod.py`), ±20 % hysteresis. A node is refined only when **all** its children are resident; otherwise it
+  is drawn itself and the missing children are requested (priority = projected cell size). Roots load at
+  start-up (0.7 MB for the world). Result: never a hole, never an overlap, never a wait.
+* Loader threads (6) read + decompress **and create the wgpu buffer** (the device is thread-safe); the render
+  thread only swaps finished buffers in. Before that change, `create_buffer_init` of up to 64 MB per frame cost
+  up to 10 ms on the render thread. LRU eviction above `--mem-mb` (default 8 GB) of nodes not visited for 60 frames;
+  children of a pending split count as visited.
+* Bugs found by the benchmark: (1) decoded nodes waiting for an upload slot were requested again → the same
+  nodes were decoded over and over (123 GB "uploaded" in a 45 s run at `--px 2`); fixed by marking them queued.
+  (2) siblings evicted while waiting for the rest of a split → livelock under memory pressure; fixed as above.
+* Reverse-Z infinite projection, camera-relative positions (precision far from the origin), back-face culling
+  for opaque geometry (winding is consistent: identical image, GPU time −27 %), cutout alpha test (also glow),
+  transparent pass back-to-front per node (water alpha ≥ 0.72), sun + ambient + squared-exponential fog,
+  emissive materials full-bright (emission pages, lava self-lit), frame-time graph + status in the window title.
+
+### Measurements (Apple M4 Pro, window 1600×900 pt = 3200×1800 px Retina, `--px 4`, no vsync, scripted flights)
+
+The built-in display runs at 120 Hz (ProMotion) and even with vsync off the compositor paces presents, so frame
+intervals snap to 8.3 / 16.7 ms. The real cost per frame is therefore measured separately: GPU time of the scene
+pass (timestamp queries, read back without waiting) and CPU work (everything except waiting for the drawable).
+"cost > 16.7" counts frames where max(CPU work, GPU) exceeds the 60 fps budget.
+
+Bench segments (`viewer <cache> --bench all [--bench-center x,z]`): **low** 120 blocks up, 60 blocks/s along a
+diagonal, 12° down; **high** 320 up, 250 blocks/s, 25° down; **turn** 360° in 8 s at 140 up; **horizon** 700 up,
+8° down, 400 blocks/s. All start cold (only roots resident) and stream while flying.
+
+| 4096×4096 cache | fps (mean) | interval p50 / p99 / max | GPU mean / p99 / max | CPU work max | cost > 16.7 ms | draws | tris |
+|---|---|---|---|---|---|---|---|
+| low | 119.9 | 8.33 / 9.80 / 17.7 | 6.35 / 7.10 / 8.00 | 2.6 | 0 | 619 | 12.6 M |
+| high | 120.0 | 8.32 / 10.6 / 12.8 | 5.21 / 7.12 / 7.84 | 3.2 | 0 | 703 | 9.8 M |
+| turn | 111.1 | 8.36 / 17.0 / 18.1 | 7.31 / 10.3 / 10.9 | 1.0 | 0 | 614 | 15.0 M |
+| horizon | 120.0 | 8.32 / 9.73 / 10.3 | 2.56 / 6.11 / 8.78 | 1.1 | 0 | 697 | 4.2 M |
+| **all (6 520 frames)** | **118.7** | 8.33 / 16.2 / 18.1 | 5.33 / 9.67 / 10.9 | 3.2 | **0** | 659 | 10.3 M |
+
+| whole world, around spawn (`--bench-center -240,-144`) | fps | interval p50 / p99 / max | GPU mean / p99 / max | CPU work max | cost > 16.7 ms | draws | tris |
+|---|---|---|---|---|---|---|---|
+| low | 108.6 | 8.34 / 19.4 / 28.7 | 7.97 / 9.72 / 10.7 | 4.9 | 0 | 3 382 | 15.6 M |
+| high | 110.5 | 8.36 / 17.1 / 18.3 | 7.59 / 9.58 / 10.2 | 3.2 | 0 | 3 594 | 14.6 M |
+| turn | 89.4 | 8.53 / 19.7 / 21.5 | 9.77 / 12.5 / 12.7 | 5.1 | 0 | 3 528 | 20.1 M |
+| horizon | 119.1 | 8.28 / 12.3 / 20.3 | 4.91 / 8.83 / 11.3 | 5.9 | 0 | 3 598 | 8.0 M |
+| **all (5 972 frames)** | **108.6** | 8.35 / 19.3 / 28.7 | 7.35 / 11.6 / 12.7 | 5.9 | **0** | 3 510 | 14.0 M |
+
+* No frame over 33 ms in either cache; the interval maxima (18–29 ms) are single missed compositor deadlines,
+  never caused by CPU work (max 5.9 ms) or GPU (max 12.7 ms). Resident GPU memory peaked at 6.3 GB (world).
+* Before back-face culling (4096, same paths): GPU mean 8.5 ms, max 15.7 ms.
+* `--px 2` (4096): GPU-bound, 29 M tris mean, GPU p99 24 ms, 62 fps mean: px 4 is the default.
+* Whole world: ~3 500 draw calls because the hierarchy reaches the world edge ~20 k blocks away; fog
+  (density 1/6000 blocks) hides the far edge. Start-up: manifest 54 ms, atlas 3 ms, roots 1 ms.
+* Comparison with usdview/Storm (v0.1.14, 960 px): first frame 20 s → < 0.1 s; flying 0.12–0.17 s/frame →
+  8–12 ms at 3200×1800; tile load 2 s stall → none (background).
+
+### Open points / simplifications (flagged)
+
+* Coarse-level skirts are a heuristic (2 cells below the column top at node borders); thin cracks are still
+  possible where a coarse node meets a much lower finer neighbour. Not visible in the screenshots taken.
+* Transparent geometry is sorted per node, not per quad (water inside one tile can mis-blend with glass).
+* Overlay: frame-time graph + streaming/memory bars drawn by the viewer; numbers are in the window title (no
+  font rendering).
+* Textures > 16 px (signs with text, banners) are downscaled to 16 px in the atlas.
+* Measurement is on the 120 Hz built-in display; on a 60 Hz display all frames would present at 16.7 ms.

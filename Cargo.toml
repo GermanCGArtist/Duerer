@@ -1,6 +1,6 @@
 [package]
 name = "duerer"
-version = "0.1.14"
+version = "0.2.0"
 edition = "2021"
 description = "Fast multithreaded Minecraft Java (1.18+) to OpenUSD exporter"
 
@@ -26,3 +26,6 @@ opt-level = 3
 lto = "thin"
 codegen-units = 4
 debug = false
+
+[workspace]
+members = [".", "viewer"]

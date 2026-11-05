@@ -1,5 +1,18 @@
 # Dürer changelog
 
+## v0.2.0 (2026-11-05)
+
+* New **real-time viewer** (`viewer/` crate, Rust + wgpu/Metal + winit; `cargo run --release -p viewer -- <cache>`):
+  quadtree LOD (screen-space, hysteresis, refine only when all children are resident), frustum culling,
+  background loader threads that also create the GPU buffers, LRU eviction, texture atlas with per-tile mips,
+  cutout, sorted transparent pass, emission, fog, fly camera, frame-time graph, `--bench` / `--screenshot`.
+* Exporter: `--viewer-cache` (next to the USD export) and `--cache-only`: GPU-ready LZ4 blobs per tile and level,
+  plus coarse levels 4–8 (256–4096-block nodes, 16–256-block cells) re-voxelised from the lod3 cells.
+* 4096×4096: cache in 59 s (4.3 GB), 118.7 fps mean at 3200×1800, GPU ≤ 10.9 ms, no frame costs > 16.7 ms.
+  Whole overworld: cache in 13.3 min (61 GB, peak 3.7 GB), 108.6 fps mean, ~3 500 draws, GPU ≤ 12.7 ms,
+  no frame costs > 16.7 ms (usdview/Storm v0.1.14: 0.12–0.17 s per frame, 20 s first frame).
+* 52 tests (2 new for the coarse re-voxelisation).
+
 ## v0.1.14 (2026-11-05)
 
 * LOD exports write one USDC layer per 8×8-chunk tile (`chunks/r.X.Z/t.X.Z.usdc`), one payload per tile:

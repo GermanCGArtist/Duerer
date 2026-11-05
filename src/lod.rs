@@ -258,7 +258,7 @@ fn classify(tile: &Tile, ctx: &LodCtx, x0: i32, y0: i32, z0: i32, f: i32, clip: 
 }
 
 /// Unit face in block-local coordinates with the game's default UVs (one texture tile).
-fn unit_face(d: Dir) -> ([[f32; 3]; 4], [[f32; 2]; 4]) {
+pub fn unit_face(d: Dir) -> ([[f32; 3]; 4], [[f32; 2]; 4]) {
     let (f, t) = ([0.0; 3], [16.0; 3]);
     let c = face_corners(d, f, t);
     let uv = default_uv(d, f, t);
@@ -269,6 +269,13 @@ fn unit_face(d: Dir) -> ([[f32; 3]; 4], [[f32; 2]; 4]) {
 /// LOD mesh of one chunk at factor `f`.
 #[allow(clippy::too_many_arguments)]
 pub fn mesh_chunk_lod(tile: &Tile, baked: &[Baked], ctx: &LodCtx, cx: i32, cz: i32, f: i32, clip: Option<Clip>, cave_cull: bool, closed: bool, tints: Option<&TintCtx>) -> BTreeMap<u32, MeshBuf> {
+    mesh_chunk_lod_cells(tile, baked, ctx, cx, cz, f, clip, cave_cull, closed, tints, false).0
+}
+
+/// Like `mesh_chunk_lod`, optionally also returning the coarse cells of the chunk (viewer cache:
+/// the base of the coarser hierarchy). Cells: (world y of cell 0, cells indexed (y * n + z) * n + x).
+#[allow(clippy::too_many_arguments)]
+pub fn mesh_chunk_lod_cells(tile: &Tile, baked: &[Baked], ctx: &LodCtx, cx: i32, cz: i32, f: i32, clip: Option<Clip>, cave_cull: bool, closed: bool, tints: Option<&TintCtx>, want_cells: bool) -> (BTreeMap<u32, MeshBuf>, Option<(i32, Vec<crate::vcache::VCell>)>) {
     let n = 16 / f;
     let ny = (tile.height as i32 + f - 1) / f;
     // coarse grid with a one-cell margin for neighbour lookups
@@ -300,6 +307,32 @@ pub fn mesh_chunk_lod(tile: &Tile, baked: &[Baked], ctx: &LodCtx, cx: i32, cz: i
             _ => fallback,
         }
     };
+    let cells = want_cells.then(|| {
+        use crate::vcache::VCell;
+        let m16 = |m: u32| m.min(u16::MAX as u32 - 1) as u16;
+        let mut v = Vec::with_capacity((n * n * (gy - 2)) as usize);
+        for y in 1..gy - 1 {
+            for z in 1..gz - 1 {
+                for x in 1..gx - 1 {
+                    let c = grid[gi(x, y, z)];
+                    v.push(match c.class {
+                        Class::Air => VCell { vis: c.vis, ..VCell::default() },
+                        Class::Fluid => {
+                            let b = &baked[c.rep as usize];
+                            let m = m16(tint(b.fluid_tint, b.fluid_mat, c.at));
+                            VCell { class: 2, opaque: false, vis: c.vis, mats: [m; 3], fluid_top: c.fluid_top }
+                        }
+                        Class::Solid => {
+                            let lm = ctx.lm[c.rep as usize];
+                            let pick = |d: Dir| lm.and_then(|m| m[d as usize]).map(|(m, t)| m16(tint(t, m, c.at))).unwrap_or(u16::MAX);
+                            VCell { class: 1, opaque: c.opaque, vis: c.vis, mats: [pick(Dir::Up), pick(Dir::North), pick(Dir::Down)], fluid_top: 0.0 }
+                        }
+                    });
+                }
+            }
+        }
+        (tile.min_y, v)
+    });
     for y in 1..gy - 1 {
         for z in 1..gz - 1 {
             for x in 1..gx - 1 {
@@ -457,7 +490,7 @@ pub fn mesh_chunk_lod(tile: &Tile, baked: &[Baked], ctx: &LodCtx, cx: i32, cz: i
         }
     }
     out.retain(|_, m| m.quads > 0);
-    out
+    (out, cells)
 }
 
 #[cfg(test)]

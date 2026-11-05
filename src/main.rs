@@ -17,6 +17,7 @@ mod nbt;
 mod registry;
 mod textures;
 mod usd;
+mod vcache;
 mod world;
 
 use anyhow::{bail, Result};
@@ -106,6 +107,12 @@ enum Cmd {
         /// Nearest-neighbour upscale factor for written textures (keeps pixels crisp in renderers that filter linearly)
         #[arg(long, default_value_t = 1)]
         texture_scale: u32,
+        /// Also write the real-time viewer cache (<out>/viewer_cache, for `viewer`). Implies --lod.
+        #[arg(long)]
+        viewer_cache: bool,
+        /// Write only the viewer cache (no USD layers). Implies --viewer-cache.
+        #[arg(long)]
+        cache_only: bool,
     },
     /// Print world version, dimensions and region extents.
     Info { world: PathBuf },
@@ -138,7 +145,9 @@ fn main() -> Result<()> {
                 println!("client jar:   {}", world::find_client_jar(&v).map(|p| p.display().to_string()).unwrap_or("not found".into()));
             }
         }
-        Cmd::Export { world, out, resourcepacks, region, dimension, threads, client_jar, no_textures, no_cave_cull, open_edges, water_opacity, format, no_greedy, no_biome_tint, biome_blend, tint_step, light_strength, no_emission, lod, lod_center, lod_distances, no_wall_seeds, texture_scale } => {
+        Cmd::Export { world, out, resourcepacks, region, dimension, threads, client_jar, no_textures, no_cave_cull, open_edges, water_opacity, format, no_greedy, no_biome_tint, biome_blend, tint_step, light_strength, no_emission, lod, lod_center, lod_distances, no_wall_seeds, texture_scale, viewer_cache, cache_only } => {
+            let viewer_cache = viewer_cache || cache_only;
+            let lod = lod || viewer_cache;
             if let Some(n) = threads {
                 rayon::ThreadPoolBuilder::new().num_threads(n).build_global()?;
             }
@@ -181,6 +190,8 @@ fn main() -> Result<()> {
                 format: if format == "usda" { usd::LayerFormat::Usda } else { usd::LayerFormat::Usdc },
                 texture_scale,
                 command_line: std::env::args().collect::<Vec<_>>().join(" "),
+                viewer_cache,
+                cache_only,
             };
             export::run(&opts)?;
         }

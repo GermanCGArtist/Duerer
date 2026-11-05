@@ -1,20 +1,22 @@
-# Dürer v0.1.14
+# Dürer v0.2.0
 
 Fast, multithreaded CLI that exports Minecraft Java worlds (1.18+, tested with 26.1.2 /
 DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) for Blender (Cycles).
+Since v0.2.0 it also writes a GPU-ready cache for **`viewer`**, a real-time rasterised viewer
+(Rust + wgpu/Metal) that flies over whole worlds at 60+ fps (see [Viewer](#viewer)).
 
 ## Build
 
 Requires Rust ≥ 1.96 (openusd's MSRV; tested with cargo 1.99.1).
 
 ```bash
-cd Versions/v0.1.14
-cargo build --release
-cp target/release/duerer bin/
-cargo test --release          # 46 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
+cd Versions/v0.2.0
+cargo build --release         # workspace: duerer (exporter) + viewer
+cp target/release/duerer target/release/viewer bin/
+cargo test --release -p duerer   # 52 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
 ```
 
-`bin/duerer` is the built binary of this version (macOS arm64). You can delete `target/` to
+`bin/duerer` and `bin/viewer` are the built binaries of this version (macOS arm64). You can delete `target/` to
 save space; it is only the build cache.
 
 ## Usage
@@ -26,7 +28,11 @@ duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x
               [--client-jar <jar>] [--no-textures] [--no-cave-cull] [--no-wall-seeds]
               [--open-edges] [--water-opacity F] [--format usdc|usda] [--no-greedy] [--no-biome-tint] [--biome-blend R] [--tint-step S] [--light-strength K] [--no-emission]
               [--lod] [--lod-center=x,z] [--lod-distances d1,d2,d3] [--texture-scale N]
+              [--viewer-cache] [--cache-only]
 ```
+
+* `--viewer-cache` also writes `<out>/viewer_cache/` for the real-time viewer (implies `--lod`);
+  `--cache-only` writes only the cache (plus `textures/`), no USD layers.
 
 * `--region` is a **block** box (inclusive) in x/z. Use `=` for negative values:
   `--region=-256,-160,-193,-97`. Without it, the whole dimension is exported (mind disk space,
@@ -118,6 +124,7 @@ duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x
 <out>/overview/r.X.Z.usdc (--lod) coarsest level merged per 8x8-chunk tile
 <out>/textures/*.png      textures, tint baked in, overlays composited, animated → frame 0
 <out>/export_stats.json   counts, timings, peak memory, skipped blocks, missing textures
+<out>/viewer_cache/       (--viewer-cache / --cache-only) GPU-ready cache for `viewer`
 ```
 
 **Coordinates:** 1 unit = 1 block = 1 m, raw Minecraft world coordinates (X east, Y up, Z south).
@@ -135,6 +142,46 @@ targets outside a payload/reference, so chunk and overview meshes *inherit* the 
 `/World/Materials/_bind_<mat>` (in materials.usda), which holds `material:binding = </World/Materials/<mat>>`;
 all meshes share the same materials (v0.1.13; v0.1.12 used per-chunk material copies). One prim per region
 instead of all arcs on `/World` makes loading chunks ~50× faster.
+
+## Viewer
+
+```bash
+cd Versions/v0.2.0
+duerer export <world> --out <out> --cache-only [--region=…]      # or --viewer-cache next to the USD export
+cargo run --release -p viewer -- <out>                            # <out> or <out>/viewer_cache
+```
+
+Controls: **WASD** move, **Space/E** up, **Q/C** down, **Shift** ×5, **mouse wheel** speed,
+**right drag** or **Tab** (captured mouse) to look, **F1** tint by LOD level, **V** vsync on/off,
+**P** print the camera as `--pos/--look`, **Esc** release mouse / quit. The window title shows frame time
+(p50/p99), GPU time of the scene pass, draw calls, triangles, resident MB and pending loads; the graph in the
+bottom-left corner shows the last 240 frame times (lines at 16.7 and 33.3 ms), the white bar pending loads,
+the blue bar GPU memory use against the budget.
+
+Options: `--px N` LOD threshold (a level is refined while one of its cells covers more than N pixels; default 4,
+±20 % hysteresis), `--mem-mb` GPU memory budget for node buffers (default 8192, LRU eviction),
+`--threads` loader threads (6), `--upload-mb` per-frame insert budget (64), `--size WxH` window (logical px),
+`--fov`, `--vsync off`, `--pos x,y,z --look yaw,pitch`, `--screenshot out.png [--after s]` (save one frame and exit),
+`--bench low|high|turn|all [--bench-out f.json]` (scripted flight, no vsync, prints frame/GPU/CPU percentiles).
+
+**Cache layout** (`viewer_cache/`, details in `src/vcache.rs`): `manifest.json` (levels, files, materials, one
+row per node), `tiles/r.X.Z.bin` (all tiles of a region at levels 0–3), `coarse.bin` (levels 4–8),
+`atlas.bin` (texture atlas). A node is one LZ4 block of 20-byte vertices (quantised u16 position + material
+id, snorm normal, f32 uv), opaque/cutout quads first, then translucent/water quads → one draw call per node and
+pass. Levels: 0–3 = full, lod1–3 per 128-block tile (exactly the USD LOD meshes); 4–8 = coarse nodes of
+256…4096 blocks, always 16×16 cells of 16…256 blocks, built by re-voxelising the level below (lod3 cells →
+16 → 32 … with the lod.rs rules), greedy-meshed. Textures: one 16 px tile per material in 1024 px pages of a
+2D texture array (Metal allows only 2048 layers, worlds have > 6 000 materials), 5 mip levels built per tile,
+plus emission pages; the shader repeats per block with `fract(uv)` and picks the mip level from the UV
+derivatives (nearest texel, no bleeding between tiles).
+
+**Renderer:** quadtree from the coarsest level down, frustum culling per node, screen-space LOD with
+hysteresis; a node is only refined once all its children are resident (else it is drawn and the children are
+requested by priority = projected cell size), so there are never holes or overlaps. Loader threads read +
+decompress + create the GPU buffer (wgpu devices are thread-safe), the render thread only swaps them in.
+Reverse-Z infinite projection, camera-relative positions, back-face culling for opaque geometry, cutout alpha
+test, transparent pass back-to-front per node (water alpha ≥ 0.72), sun + ambient + squared-exponential fog,
+emissive blocks shown full-bright.
 
 ## Tools
 
