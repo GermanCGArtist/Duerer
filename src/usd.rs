@@ -17,8 +17,8 @@
 //! Blender's USD importer converts Y-up stages to its Z-up world on import, so north
 //! (−Z in Minecraft) ends up as +Y in Blender.
 //!
-//! LOD exports (v0.1.12): regions/r.X.Z.usda has one prim per chunk with a *payload* to its
-//!   chunk layer (chunk meshes bind to chunk-local `Looks` materials, see `look_names`), and
+//! LOD exports (v0.1.14): regions/r.X.Z.usda has one prim per 8x8-chunk tile with a *payload* to
+//!   its tile layer chunks/r.X.Z/t.X.Z.usdc (v0.1.12/13: one payload per chunk layer) (chunk meshes bind to chunk-local `Looks` materials, see `look_names`), and
 //!   overview/r.X.Z.usdc holds the coarsest LOD merged per 8x8-chunk tile (always loaded,
 //!   authored invisible). Non-LOD exports keep the reference layout below.
 //! TODO(usdc): binary crate output (smaller, faster to load).
@@ -308,8 +308,17 @@ pub fn chunk_data(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
     let chunks = sp("/World/Chunks")?;
     prim(&mut d, &chunks, "Scope");
     set(&mut d, &chunks, "primChildren", toks(&[&name]));
+    chunk_into(&mut d, "/World/Chunks", cx, cz, variants, lod)?;
+    Ok(d)
+}
 
-    let cpath = format!("/World/Chunks/{name}");
+/// Author chunk prim `<parent>/c_X_Z` with all its contents into `d` (the parent's primChildren
+/// are the caller's business).
+pub fn chunk_into(d: &mut openusd::sdf::Data, parent: &str, cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) -> Result<()> {
+    use data::*;
+    let mut d = d;
+    let name = format!("c_{}_{}", prim_coord(cx), prim_coord(cz));
+    let cpath = format!("{parent}/{name}");
     let c = sp(&cpath)?;
     prim(&mut d, &c, "Xform");
     let mut cd: std::collections::HashMap<String, Value> = [("chunkX".to_string(), Value::Int(cx)), ("chunkZ".to_string(), Value::Int(cz))].into_iter().collect();
@@ -376,7 +385,7 @@ pub fn chunk_data(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
         attr(&mut d, &sp(&format!("{hp}.lod:domain"))?, "token", tok("imaging"), None, true);
         attr(&mut d, &sp(&format!("{hp}.thresholds"))?, "float[]", Value::FloatVec(lod.to_vec()), None, true);
     }
-    Ok(d)
+    Ok(())
 }
 
 fn mesh_text(s: &mut String, mat: &Material, m: &MeshBuf, binding: Option<&str>) {
@@ -458,24 +467,86 @@ pub fn chunk_text(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
 /// Chunks per overview tile edge (8 chunks = 128 blocks).
 pub const TILE: i32 = 8;
 
-/// One chunk entry of a payload region layer: chunk x/z, height range of its full-detail geometry.
-pub type PayloadChunk = (i32, i32, i32, i32);
+/// One tile of a LOD export: tile x/z, height range, its chunks (x, z, static LOD index).
+pub struct TileEntry {
+    pub tx: i32,
+    pub tz: i32,
+    pub y0: i32,
+    pub y1: i32,
+    pub chunks: Vec<(i32, i32, usize)>,
+}
 
-/// Region layer of a LOD export: one prim per chunk carrying a **payload** to its chunk layer, plus
-/// customData (chunk coordinates, height range, overview tile) so tools can place unloaded chunks.
-/// `usdview --unloaded` opens such a stage without reading any chunk layer.
-pub fn write_payload_region(path: &Path, chunks: &[PayloadChunk], ext: &str) -> Result<u64> {
-    let mut s = String::with_capacity(256 * chunks.len() + 256);
+/// Relative path (from the stage root) of a tile layer: `chunks/r.RX.RZ/t.TX.TZ.usdc`.
+pub fn tile_file(tx: i32, tz: i32) -> String {
+    let (rx, rz) = ((tx * TILE).div_euclid(32), (tz * TILE).div_euclid(32));
+    format!("chunks/r.{rx}.{rz}/t.{tx}.{tz}.usdc")
+}
+
+/// Tile layer (USDC, v0.1.14): the chunks of one 8x8-chunk tile under `/Tile` (defaultPrim), loaded
+/// as one payload. One file per tile instead of per chunk: ~64x fewer files (exFAT and other
+/// cluster-based file systems waste up to a cluster per file) and one payload arc per tile.
+pub fn write_tile_layer(path: &Path, chunks: &[(i32, i32, Vec<Variant>)], lod: LodThresholds) -> Result<u64> {
+    use data::*;
+    let mut d = Data::new();
+    let root = sp("/")?;
+    d.create_spec(root.clone(), SpecType::PseudoRoot);
+    set(&mut d, &root, "defaultPrim", tok("Tile"));
+    set(&mut d, &root, "metersPerUnit", Value::Double(1.0));
+    set(&mut d, &root, "upAxis", tok("Y"));
+    set(&mut d, &root, "primChildren", toks(&["Tile"]));
+    let t = sp("/Tile")?;
+    prim(&mut d, &t, "Xform");
+    let names: Vec<String> = chunks.iter().map(|c| format!("c_{}_{}", prim_coord(c.0), prim_coord(c.1))).collect();
+    set(&mut d, &t, "primChildren", toks(&names.iter().map(|s| s.as_str()).collect::<Vec<_>>()));
+    for (cx, cz, variants) in chunks {
+        chunk_into(&mut d, "/Tile", *cx, *cz, variants, lod)?;
+    }
+    let usdc = openusd::sdf::LayerRegistry::find_by_id("usdc").ok_or_else(|| anyhow::anyhow!("openusd: no usdc format"))?;
+    let mut buf = std::io::Cursor::new(Vec::with_capacity(1 << 22));
+    usdc.write(&d, &mut buf).map_err(|e| anyhow::anyhow!("openusd write {}: {e}", path.display()))?;
+    let bytes = buf.into_inner();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, &bytes)?;
+    Ok(bytes.len() as u64)
+}
+
+/// Region layer of a LOD export: one prim per tile, `/World/Chunks/t_X_Z`, carrying a **payload** to
+/// its tile layer, customData (tile coordinates, height range) so tools can place unloaded tiles,
+/// and the static LOD selection of its chunks (overs, composed only when the tile is loaded).
+/// `usdview --unloaded` opens such a stage without reading any tile layer.
+pub fn write_payload_region(path: &Path, tiles: &[TileEntry]) -> Result<u64> {
+    let mut s = String::with_capacity(4096 + 400 * tiles.iter().map(|t| t.chunks.len()).sum::<usize>());
     header(&mut s, "");
     s.push_str("def Xform \"World\"\n{\n    def Scope \"Chunks\"\n    {\n");
-    for &(cx, cz, y0, y1) in chunks {
-        let name = format!("c_{}_{}", prim_coord(cx), prim_coord(cz));
+    for t in tiles {
         let _ = write!(
             s,
-            "        def Xform \"{name}\" (\n            customData = {{\n                int chunkX = {cx}\n                int chunkZ = {cz}\n                int tileX = {}\n                int tileZ = {}\n                int yMax = {y1}\n                int yMin = {y0}\n            }}\n            prepend payload = @../chunks/c.{cx}.{cz}.{ext}@</World/Chunks/{name}>\n        )\n        {{\n        }}\n",
-            cx.div_euclid(TILE),
-            cz.div_euclid(TILE)
+            "        def Xform \"t_{}_{}\" (\n            customData = {{\n                int chunks = {}\n                int tileX = {}\n                int tileZ = {}\n                int yMax = {}\n                int yMin = {}\n            }}\n            prepend payload = @../{}@</Tile>\n        )\n        {{\n",
+            prim_coord(t.tx),
+            prim_coord(t.tz),
+            t.chunks.len(),
+            t.tx,
+            t.tz,
+            t.y1,
+            t.y0,
+            tile_file(t.tx, t.tz)
         );
+        // Static LOD choice (renderers without UsdLod support, e.g. Blender): default index + visibility.
+        for &(cx, cz, sel) in &t.chunks {
+            if sel == 0 {
+                continue;
+            }
+            let _ = write!(
+                s,
+                "            over \"c_{}_{}\"\n            {{\n                over \"Lod\"\n                {{\n                    int lod:default:index = {sel}\n                    over \"full\"\n                    {{\n                        token visibility = \"invisible\"\n                    }}\n                    over \"{}\"\n                    {{\n                        token visibility = \"inherited\"\n                    }}\n                }}\n            }}\n",
+                prim_coord(cx),
+                prim_coord(cz),
+                crate::lod::NAMES[sel]
+            );
+        }
+        s.push_str("        }\n");
     }
     s.push_str("    }\n}\n");
     std::fs::write(path, &s)?;

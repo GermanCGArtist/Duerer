@@ -24,13 +24,14 @@ while [[ $# -gt 0 && $1 != "--" ]]; do
 done
 [[ ${1:-} == "--" ]] && shift
 
-RUN=$ROOT/export/${VERSION}_$(date +%Y%m%d-%H%M)_${DESC}
+# DUERER_EXPORT_ROOT: write the run folder elsewhere (e.g. an external disk); default <project>/export
+RUN=${DUERER_EXPORT_ROOT:-$ROOT/export}/${VERSION}_$(date +%Y%m%d-%H%M)_${DESC}
 mkdir -p $RUN
 LOG=$RUN/run.log
 {
   echo "# Duerer test run $(date '+%Y-%m-%d %H:%M:%S')"
   echo "binary:  $BIN ($VERSION)"
-  echo "free disk before: $(df -h $ROOT | tail -1 | awk '{print $4}')"
+  echo "free disk before: $(df -h ${DUERER_EXPORT_ROOT:-$ROOT} | tail -1 | awk '{print $4}')"
   echo "command: $BIN export $* --out $RUN/stage"
   echo
 } > $LOG
@@ -67,7 +68,7 @@ if [[ $RENDER == 1 ]]; then
   grep -E "BLENDER_REPORT|Error|error" $RUN/blender_stdout.txt | head -20 >> $LOG
   grep -E "Time:|Saved:" $RUN/blender_stdout.txt | tail -4 >> $LOG
 fi
-echo "free disk after: $(df -h $ROOT | tail -1 | awk '{print $4}')" >> $LOG
+echo "free disk after: $(df -h ${DUERER_EXPORT_ROOT:-$ROOT} | tail -1 | awk '{print $4}')" >> $LOG
 echo $RUN
 tail -25 $LOG
 exit $VSTATUS

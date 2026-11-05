@@ -43,8 +43,8 @@ def main():
     print("upAxis:", UsdGeom.GetStageUpAxis(stage), "metersPerUnit:", UsdGeom.GetStageMetersPerUnit(stage))
     prims = list(stage.Traverse())
     meshes = [p for p in prims if p.IsA(UsdGeom.Mesh)]
-    # chunk prims: /World/Chunks/c_X_Z or (streaming LOD exports) /World/Regions/r_X_Z/c_X_Z
-    chunks = [p for p in prims if p.GetName().startswith("c_") and p.GetParent() and (p.GetParent().GetName() == "Chunks" or p.GetParent().GetParent().GetName() == "Regions")]
+    # chunk prims: /World/Chunks/c_X_Z or (LOD exports, v0.1.14) /World/Regions/r_X_Z/t_X_Z/c_X_Z
+    chunks = [p for p in prims if p.GetName().startswith("c_") and p.GetParent() and (p.GetParent().GetName() == "Chunks" or p.GetParent().GetName().startswith("t_"))]
     mats = [p for p in prims if p.IsA(UsdShade.Material)]
     faces = 0
     unbound = 0

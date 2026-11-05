@@ -6,8 +6,9 @@ renderer to do: for every prim with LODRootAPI choose an item and show it while 
 Visibility is written into a layer the caller chooses (usdview: the session layer), so the scene
 files on disk are never modified.
 
-Streaming (LOD exports since v0.1.12): every chunk (/World/Regions/r_X_Z/c_X_Z) is a payload and
-/World/Overview/r_X_Z/t_X_Z holds the coarsest level merged per 8x8-chunk tile. `stream(...)` loads the chunk payloads of the tiles
+Streaming (LOD exports since v0.1.14): every 8x8-chunk tile (/World/Regions/r_X_Z/t_X_Z) is a payload
+holding its chunks (.../t_X_Z/c_X_Z), and /World/Overview/r_X_Z/t_X_Z holds the coarsest level of
+the tile merged into one mesh per material. `stream(...)` loads the chunk payloads of the tiles
 nearest to the camera (within a budget), unloads far ones, and shows the overview tile wherever
 the chunks are not loaded. Open the stage unloaded (`usdview --unloaded`) so nothing else is read.
 
@@ -67,25 +68,21 @@ class _Root(object):
 
 
 class _Tile(object):
-    """An 8x8-chunk tile. `loaded_chunks`: chunk paths whose payload is loaded. `shown`: chunks visible
-    and overview hidden (only when all chunks are loaded). `written`: the state last written to the
-    session layer (None = nothing written yet)."""
+    """An 8x8-chunk tile prim with a payload. `shown`: chunks visible and overview tile hidden (only
+    when loaded). `written`: the state last written to the session layer (None = nothing written)."""
 
-    __slots__ = ("key", "chunks", "lo", "hi", "overview", "loaded_chunks", "shown", "written")
+    __slots__ = ("key", "path", "lo", "hi", "overview", "loaded", "shown", "written", "roots")
 
-    def __init__(self, key):
+    def __init__(self, key, path, lo, hi):
         self.key = key
-        self.chunks = []
-        self.lo = [float("inf")] * 3
-        self.hi = [float("-inf")] * 3
+        self.path = path
+        self.lo = lo
+        self.hi = hi
         self.overview = None
-        self.loaded_chunks = set()
+        self.loaded = False
         self.shown = False
         self.written = None
-
-    @property
-    def loaded(self):
-        return len(self.loaded_chunks) == len(self.chunks)
+        self.roots = []
 
 
 def _box(chunk):
@@ -125,24 +122,20 @@ class LodSwitcher(object):
             return
         for parent in parents:
             for c in parent.GetFilteredChildren(pred):
-                if c.HasAuthoredPayloads():
+                cd = c.GetCustomData()
+                if c.HasAuthoredPayloads() and cd.get("tileX") is not None and cd.get("chunks") is not None:
+                    # v0.1.14 tile prim: payload with the tile's chunks
                     self.streaming = True
-                    cd = c.GetCustomData()
-                    key = (cd.get("tileX"), cd.get("tileZ"))
-                    box = _box(c)
-                    if None not in key and box:
-                        t = self.tiles.get(key)
-                        if t is None:
-                            t = self.tiles[key] = _Tile(key)
-                        t.chunks.append(c.GetPath())
-                        for i in range(3):
-                            t.lo[i] = min(t.lo[i], box[0][i])
-                            t.hi[i] = max(t.hi[i], box[1][i])
-                if c.IsLoaded():
+                    tx, tz = cd["tileX"], cd["tileZ"]
+                    n = 8 * 16  # tile edge in blocks
+                    lo = [tx * n * 1.0, float(cd.get("yMin", -64)), tz * n * 1.0]
+                    hi = [lo[0] + n, float(cd.get("yMax", 320)), lo[2] + n]
+                    t = self.tiles[(tx, tz)] = _Tile((tx, tz), c.GetPath(), lo, hi)
+                    if c.IsLoaded():
+                        t.loaded = t.shown = True
+                        self._add_tile_roots(t)
+                elif c.IsLoaded():
                     self._add_chunk(c)
-        for t in self.tiles.values():
-            t.loaded_chunks = set(p for p in t.chunks if stage.GetPrimAtPath(p).IsLoaded())
-            t.shown = t.loaded
         # overview tiles: /World/Overview/r_X_Z/t_X_Z with customData tileX/tileZ
         overview = stage.GetPrimAtPath("/World/Overview")
         for r in (overview.GetChildren() if overview else []):
@@ -162,6 +155,12 @@ class LodSwitcher(object):
         lod = chunk.GetChild("Lod")
         if lod and lod.HasAPI(UsdLod.RootAPI):
             self._add_root(lod, _box(chunk))
+            return lod.GetPath()
+        return None
+
+    def _add_tile_roots(self, t):
+        prim = self.stage.GetPrimAtPath(t.path)
+        t.roots = [p for p in (self._add_chunk(c) for c in prim.GetChildren()) if p is not None] if prim else []
 
     def _add_root(self, prim, box):
         api = UsdLod.RootAPI(prim)
@@ -225,30 +224,28 @@ class LodSwitcher(object):
         attr.default = value
 
     def _write_tile(self, layer, t):
-        """Chunks visible + overview tile hidden when shown; else chunks hidden + overview visible."""
+        """Shown: tile prim visible, overview tile hidden; otherwise the other way round."""
         if t.written == t.shown:
             return
-        for p in t.loaded_chunks:
-            self._vis(layer, p, None if t.shown else "invisible")
+        self._vis(layer, t.path, None if t.shown else "invisible")
         if t.overview is not None:
             self._vis(layer, t.overview, "invisible" if t.shown else None)
         t.written = t.shown
 
-    def stream(self, viewpoint, layer, vfov_deg, height_px, load_px=6.0, budget=24, chunks_per_step=64, max_loaded=None):
-        """Stream chunk payloads around the camera with as little Hydra work as possible.
+    def stream(self, viewpoint, layer, vfov_deg, height_px, load_px=6.0, budget=24, tiles_per_step=1, max_loaded=None):
+        """Stream tile payloads around the camera with as little Hydra work as possible.
 
-        Loading or unloading payloads is expensive in Hydra (measured: ~0.7 s to load and ~2.7 s to
-        unload one 64-chunk tile), visibility changes are cheap. So:
+        Loading or unloading payloads is expensive in Storm (measured on v0.1.13: ~0.4-0.7 s per load
+        and ~2.7 s per unloaded 64-chunk tile, mostly draw-batch rebuilds), visibility changes are
+        cheap. So:
           * the nearest `budget` tiles whose overview cells would appear larger than `load_px` are
-            *wanted*; wanted tiles that are fully loaded are shown, all others show the overview;
-          * at most `chunks_per_step` chunk payloads are loaded per call (nearest wanted tile first),
-            invisible until their tile is complete, then the tile swaps from overview to chunks.
-            Every load/unload costs a roughly fixed ~0.4-0.7 s in Storm (draw batches are rebuilt), so
-            callers pass 0 while the camera moves and load a whole tile per call when it rests;
+            *wanted*; wanted tiles that are loaded are shown, all others show the overview;
+          * at most `tiles_per_step` tiles are loaded per call (nearest first), invisible during the
+            load, then swapped in; callers pass 0 while the camera moves;
           * tiles are only unloaded when more than `max_loaded` (default 3x budget) are loaded, the
-            farthest one per call.
-        Returns (#chunks loaded, #tiles unloaded, #tiles whose visibility changed); `self.pending` says
-        whether loads/unloads are still outstanding."""
+            farthest unwanted one per call, never while `tiles_per_step` is 0.
+        Returns (#tiles loaded, #tiles unloaded, #tiles whose visibility changed); `self.pending`
+        says whether loads/unloads are outstanding."""
         if not self.streaming:
             self.pending = False
             return 0, 0, 0
@@ -267,46 +264,33 @@ class LodSwitcher(object):
         want = [self.tiles[k] for _, k in cand[:budget]]
         wanted = set(t.key for t in want)
 
-        # 1) load a few chunks of the nearest incomplete wanted tiles (hidden until complete)
-        todo = []
-        for t in want:
-            if not t.loaded:
-                todo += [p for p in t.chunks if p not in t.loaded_chunks]
-                if len(todo) >= chunks_per_step:
-                    break
-        todo = todo[:chunks_per_step]
+        # 1) load the nearest wanted tiles (hidden during the load)
+        todo = [t for t in want if not t.loaded][:tiles_per_step]
         if todo:
             with Sdf.ChangeBlock():
-                for p in todo:
-                    self._vis(layer, p, "invisible")
-            self.stage.LoadAndUnload(todo, [])
-            by_path = {}
-            for t in want:
-                for p in t.chunks:
-                    by_path[p] = t
-            for p in todo:
-                t = by_path[p]
-                t.loaded_chunks.add(p)
-                c = self.stage.GetPrimAtPath(p)
-                if c and c.IsLoaded():
-                    self._add_chunk(c)
+                for t in todo:
+                    self._vis(layer, t.path, "invisible")
+                    t.written = False
+            self.stage.LoadAndUnload([t.path for t in todo], [])
+            for t in todo:
+                t.loaded = True
+                self._add_tile_roots(t)
 
-        # 2) unload the farthest unwanted tile if over the high-water mark
+        # 2) unload the farthest unwanted tile above the high-water mark
         unloaded = 0
-        loaded = [t for t in self.tiles.values() if t.loaded_chunks]
-        if len(loaded) > max_loaded and chunks_per_step > 0:
+        loaded = [t for t in self.tiles.values() if t.loaded]
+        if len(loaded) > max_loaded and tiles_per_step > 0:
             far = max((t for t in loaded if t.key not in wanted), key=lambda t: dist[t.key], default=None)
             if far is not None:
-                paths = list(far.loaded_chunks)
-                self.stage.LoadAndUnload([], paths)
+                self.stage.LoadAndUnload([], [far.path])
                 with Sdf.ChangeBlock():
-                    for p in paths:
-                        self._roots.pop(p.AppendChild("Lod"), None)
-                        self._vis(layer, p, None)
+                    for r in far.roots:
+                        self._roots.pop(r, None)
+                    self._vis(layer, far.path, None)
                     if far.overview is not None:
                         self._vis(layer, far.overview, None)
-                far.loaded_chunks = set()
-                far.shown = False
+                far.roots = []
+                far.loaded = far.shown = False
                 far.written = None
                 unloaded = 1
 
@@ -315,10 +299,10 @@ class LodSwitcher(object):
         with Sdf.ChangeBlock():
             for t in self.tiles.values():
                 t.shown = t.key in wanted and t.loaded
-                if t.written != t.shown and (t.loaded_chunks or t.written is not None):
+                if t.written != t.shown and (t.loaded or t.written is not None):
                     self._write_tile(layer, t)
                     changed += 1
-        n_loaded = sum(1 for t in self.tiles.values() if t.loaded_chunks)
+        n_loaded = sum(1 for t in self.tiles.values() if t.loaded)
         self.pending = any(not t.loaded for t in want) or n_loaded > max_loaded
         return len(todo), unloaded, changed
 
@@ -395,8 +379,7 @@ class LodSwitcher(object):
                 r.index = None
                 r.dist = None
             for t in self.tiles.values():
-                for p in t.loaded_chunks:
-                    self._vis(layer, p, None)
+                self._vis(layer, t.path, None)
                 if t.overview is not None:
                     self._vis(layer, t.overview, None)
                 t.written = None

@@ -344,7 +344,8 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         let lm: Vec<Option<crate::lod::LodMats>> = if o.lod { baked.iter().map(crate::lod::lod_mats).collect() } else { Vec::new() };
         let lod_keys: Vec<String> = if lm.is_empty() { Vec::new() } else { reg.snapshot().iter().take(baked.len()).map(|s| s.key()).collect() };
         let lod_ctx = (!lm.is_empty()).then(|| crate::lod::LodCtx::new(&tile, &baked, &baker.mats, &lm, &lod_keys));
-        type Done = (i32, i32, usize, u64, f32, f32, [usize; 3], usize, Option<BTreeMap<u32, crate::mesh::MeshBuf>>);
+        type Lods = (BTreeMap<u32, crate::mesh::MeshBuf>, Vec<BTreeMap<u32, crate::mesh::MeshBuf>>);
+        type Done = (i32, i32, usize, u64, f32, f32, [usize; 3], usize, Option<Lods>);
         let results: Vec<Result<Option<Done>>> = to_mesh
             .par_iter()
             .zip(placed.par_iter())
@@ -375,37 +376,26 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                     lo = lo.min(a[1]);
                     hi = hi.max(b[1]);
                 }
-                let path = out_dir.join("chunks").join(format!("c.{}.{}.{}", c.cx, c.cz, fmt.ext()));
-                let mut variants: Vec<usd::Variant> = vec![(crate::lod::NAMES[0], sorted)];
-                for (i, l) in lods.iter().enumerate() {
-                    variants.push((crate::lod::NAMES[i + 1], sort(l)));
+                if o.lod {
+                    // LOD exports write one layer per tile after all chunks are meshed
+                    drop(sorted);
+                    return Ok(Some((c.cx, c.cz, quads, 0, lo, hi, lq, sel, Some((meshes, lods)))));
                 }
+                let path = out_dir.join("chunks").join(format!("c.{}.{}.{}", c.cx, c.cz, fmt.ext()));
+                let variants: Vec<usd::Variant> = vec![(crate::lod::NAMES[0], sorted)];
                 let bytes = usd::write_chunk_layer(&path, c.cx, c.cz, &variants, o.lod_distances, fmt)?;
-                drop(variants);
-                // the coarsest level goes into the overview tile as well
-                let mut lods = lods;
-                let coarsest = lods.pop();
-                Ok(Some((c.cx, c.cz, quads, bytes, lo, hi, lq, sel, coarsest)))
+                Ok(Some((c.cx, c.cz, quads, bytes, lo, hi, lq, sel, None)))
             })
             .collect();
         let mut refs = Vec::new();
-        let mut pchunks: Vec<usd::PayloadChunk> = Vec::new();
-        // overview tile (tz, tx) -> merged coarsest meshes per material, height range
-        let mut tiles: BTreeMap<(i32, i32), (BTreeMap<u32, crate::mesh::MeshBuf>, i32, i32)> = BTreeMap::new();
+        // LOD: chunk results per tile (tz, tx)
+        let mut outs: Vec<(i32, i32, i32, i32, usize, Lods)> = Vec::new();
         for r in results {
             match r? {
                 None => n_empty += 1,
-                Some((cx, cz, q, b, lo, hi, lq, sel, coarsest)) => {
-                    pchunks.push((cx, cz, lo.floor() as i32, hi.ceil() as i32));
-                    if let Some(ms) = coarsest {
-                        let (tx, tz) = (cx.div_euclid(usd::TILE), cz.div_euclid(usd::TILE));
-                        let e = tiles.entry((tz, tx)).or_insert_with(|| (BTreeMap::new(), i32::MAX, i32::MIN));
-                        e.1 = e.1.min(lo.floor() as i32);
-                        e.2 = e.2.max(hi.ceil() as i32);
-                        let off = [((cx - tx * usd::TILE) * 16) as f32, 0.0, ((cz - tz * usd::TILE) * 16) as f32];
-                        for (mid, m) in &ms {
-                            e.0.entry(*mid).or_default().append(m, off);
-                        }
+                Some((cx, cz, q, b, lo, hi, lq, sel, lods)) => {
+                    if let Some(l) = lods {
+                        outs.push((cx, cz, lo.floor() as i32, hi.ceil() as i32, sel, l));
                     }
                     n_exported += 1;
                     for i in 0..3 {
@@ -423,13 +413,61 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
             }
         }
         refs.sort();
-        tm.mesh_write += t.elapsed().as_secs_f64();
+        let mut n_tiles = 0usize;
         if !refs.is_empty() {
             let name = format!("r.{rx}.{rz}.usda");
             if o.lod {
-                pchunks.sort_by_key(|c| (c.1, c.0));
-                total_bytes += usd::write_payload_region(&o.out.join("regions").join(&name), &pchunks, o.format.ext())?;
-                let ov: Vec<usd::OverviewTile> = tiles.iter().filter(|(_, t)| !t.0.is_empty()).map(|((tz, tx), t)| (*tx, *tz, t.1, t.2, sorted_meshes(&t.0, &baker.mats.list))).collect();
+                outs.sort_by_key(|c| (c.1, c.0));
+                let mut groups: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
+                for (i, c) in outs.iter().enumerate() {
+                    groups.entry((c.1.div_euclid(usd::TILE), c.0.div_euclid(usd::TILE))).or_default().push(i);
+                }
+                let groups: Vec<((i32, i32), Vec<usize>)> = groups.into_iter().collect();
+                n_tiles = groups.len();
+                // tile layers, in parallel
+                let written: Vec<Result<u64>> = groups
+                    .par_iter()
+                    .map(|((tz, tx), idx)| {
+                        let chunks: Vec<(i32, i32, Vec<usd::Variant>)> = idx
+                            .iter()
+                            .map(|&i| {
+                                let c = &outs[i];
+                                let mut v: Vec<usd::Variant> = vec![(crate::lod::NAMES[0], sorted_meshes(&c.5 .0, mats_list))];
+                                for (k, l) in c.5 .1.iter().enumerate() {
+                                    v.push((crate::lod::NAMES[k + 1], sorted_meshes(l, mats_list)));
+                                }
+                                (c.0, c.1, v)
+                            })
+                            .collect();
+                        usd::write_tile_layer(&out_dir.join(usd::tile_file(*tx, *tz)), &chunks, o.lod_distances)
+                    })
+                    .collect();
+                for w in written {
+                    total_bytes += w?;
+                }
+                // region layer (tile payloads + static LOD choice) and overview (coarsest level per tile)
+                let mut entries = Vec::new();
+                let mut ov_tiles: Vec<(i32, i32, i32, i32, BTreeMap<u32, crate::mesh::MeshBuf>)> = Vec::new();
+                for ((tz, tx), idx) in &groups {
+                    let (y0, y1) = idx.iter().fold((i32::MAX, i32::MIN), |a, &i| (a.0.min(outs[i].2), a.1.max(outs[i].3)));
+                    entries.push(usd::TileEntry { tx: *tx, tz: *tz, y0, y1, chunks: idx.iter().map(|&i| (outs[i].0, outs[i].1, outs[i].4)).collect() });
+                    let mut merged: BTreeMap<u32, crate::mesh::MeshBuf> = BTreeMap::new();
+                    for &i in idx {
+                        let c = &outs[i];
+                        if let Some(coarsest) = c.5 .1.last() {
+                            let off = [((c.0 - tx * usd::TILE) * 16) as f32, 0.0, ((c.1 - tz * usd::TILE) * 16) as f32];
+                            for (mid, m) in coarsest {
+                                merged.entry(*mid).or_default().append(m, off);
+                            }
+                        }
+                    }
+                    if !merged.is_empty() {
+                        ov_tiles.push((*tx, *tz, y0, y1, merged));
+                    }
+                }
+                drop(outs);
+                total_bytes += usd::write_payload_region(&o.out.join("regions").join(&name), &entries)?;
+                let ov: Vec<usd::OverviewTile> = ov_tiles.iter().map(|t| (t.0, t.1, t.2, t.3, sorted_meshes(&t.4, &baker.mats.list))).collect();
                 overview_quads += ov.iter().flat_map(|t| t.4.iter()).map(|(_, m)| m.quads).sum::<usize>();
                 if !ov.is_empty() {
                     let oname = format!("r.{rx}.{rz}.usdc");
@@ -444,12 +482,14 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
             region_layers.push(format!("./regions/{name}"));
             region_keys.push((*rx, *rz));
         }
+        tm.mesh_write += t.elapsed().as_secs_f64();
         println!(
-            "region {rx},{rz}: tile {}x{} chunks, {} loaded, {} layers written, {:.2}s total so far, peak RSS {} MB",
+            "region {rx},{rz}: tile {}x{} chunks, {} loaded, {} chunks written{}, {:.2}s total so far, peak RSS {} MB",
             cx1 - cx0 + 1,
             cz1 - cz0 + 1,
             loaded.len(),
             refs.len(),
+            if o.lod { format!(" in {n_tiles} tile layers") } else { String::new() },
             t0.elapsed().as_secs_f64(),
             peak_rss_bytes() / (1 << 20)
         );
@@ -481,36 +521,9 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         total_bytes += w.len() as u64;
     }
     let mut root_refs = vec!["./materials.usda".to_string()];
-    let mut sublayers = String::new();
-    if o.lod {
-        // Overs in a sublayer of the root are stronger than the referenced chunk layers' default.
-        lod_selection.sort();
-        // chunk prims live under their region prim (see usd::write_streaming_world)
-        let mut s = String::from("#usda 1.0\n(\n    doc = \"Duerer static LOD selection (by distance to the export LOD centre): chunks not listed show full detail. The UsdLod distance heuristics in the chunk layers allow live, camera-based selection.\"\n)\n\nover \"World\"\n{\n    over \"Regions\"\n    {\n");
-        let mut by_reg: BTreeMap<(i32, i32), Vec<(i32, i32, usize)>> = BTreeMap::new();
-        for &(cx, cz, sel) in &lod_selection {
-            by_reg.entry((cx.div_euclid(32), cz.div_euclid(32))).or_default().push((cx, cz, sel));
-        }
-        // Static choice for renderers without UsdLod support (Blender, today's usdview): default
-        // index + item visibility. UsdLod-aware renderers evaluate the distance heuristic instead.
-        for ((rx, rz), list) in &by_reg {
-            s.push_str(&format!("        over \"r_{}_{}\"\n        {{\n", usd::prim_coord(*rx), usd::prim_coord(*rz)));
-            for (cx, cz, sel) in list {
-                s.push_str(&format!(
-                    "            over \"c_{}_{}\"\n            {{\n                over \"Lod\"\n                {{\n                    int lod:default:index = {}\n\n                    over \"full\"\n                    {{\n                        token visibility = \"invisible\"\n                    }}\n\n                    over \"{}\"\n                    {{\n                        token visibility = \"inherited\"\n                    }}\n                }}\n            }}\n",
-                    usd::prim_coord(*cx),
-                    usd::prim_coord(*cz),
-                    sel,
-                    crate::lod::NAMES[*sel]
-                ));
-            }
-            s.push_str("        }\n");
-        }
-        s.push_str("    }\n}\n");
-        std::fs::write(o.out.join("lod_selection.usda"), &s)?;
-        total_bytes += s.len() as u64;
-        sublayers = "    subLayers = [\n        @./lod_selection.usda@\n    ]\n".to_string();
-    }
+    // LOD exports: the static LOD choice lives in the region layers (overs inside each tile prim;
+    // a root sublayer listing every chunk would be ~400 MB of text for a whole world).
+    let sublayers = String::new();
     root_refs.extend(region_layers.iter().cloned());
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let custom = format!(

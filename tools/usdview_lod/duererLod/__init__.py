@@ -56,8 +56,8 @@ class _Live(object):
 
     def tick(self, api, force=False):
         """Every 250 ms. While the camera moves only cheap visibility changes happen (LOD levels,
-        overview/chunk swaps of loaded tiles); chunk payloads are loaded, one tile per tick, only
-        while the camera rests, because each load stalls Storm for ~0.5 s."""
+        overview/tile swaps of loaded tiles); tile payloads are loaded, one per tick, only while the
+        camera rests, because each load stalls Storm for ~0.5 s."""
         if api.stage is None:
             return  # no stage (closing / reloading)
         sw = self._ensure(api)
@@ -72,7 +72,7 @@ class _Live(object):
         self.last = state
         layer = api.stage.GetSessionLayer()
         # moving: no loads (keeps navigation at static-frame speed); resting: one tile per tick
-        loaded, unloaded, swapped = sw.stream(pos, layer, fov, height, budget=self.budget, chunks_per_step=0 if (moved and not force) else 64)
+        loaded, unloaded, swapped = sw.stream(pos, layer, fov, height, budget=self.budget, tiles_per_step=0 if (moved and not force) else 1)
         screen = (fov, height, self.max_px) if self.max_px else None
         n = sw.update(pos, layer, screen)
         if n or loaded or unloaded or swapped:

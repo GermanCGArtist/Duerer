@@ -1,5 +1,14 @@
 # Dürer changelog
 
+## v0.1.14 (2026-11-05)
+
+* LOD exports write one USDC layer per 8×8-chunk tile (`chunks/r.X.Z/t.X.Z.usdc`), one payload per tile:
+  64× fewer files (exFAT / external disks), 4096×4096 export 84 s instead of 132 s.
+* Static LOD selection moved from `lod_selection.usda` into the region layers.
+* usdview plugin streams tile prims. `run_test.sh` honours `DUERER_EXPORT_ROOT`.
+* Whole overworld exported: 907 449 chunks, 1.63 bn faces, 127 GB, 18 min, peak 5 GB; opens unloaded in
+  7 s, first frame 20 s, flying 0.12–0.17 s/frame, tile loads ~2 s (overview mesh count is the limit).
+
 ## v0.1.13 (2026-11-05)
 
 * Shared materials in LOD exports: meshes inherit `/World/Materials/_bind_<mat>` (binding class) instead

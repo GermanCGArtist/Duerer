@@ -1,4 +1,4 @@
-# Dürer v0.1.13 – Notes
+# Dürer v0.1.14 – Notes
 
 (Earlier notes carried over; version additions at the end.)
 
@@ -613,3 +613,46 @@ Remaining: while the camera rests and tiles fill in, the view updates at ~1.5 fp
 loaded (~18 s for 24 tiles); flying beyond the loaded area shows the overview until you stop. Fewer prims
 per chunk (e.g. one mesh per chunk level with all materials via a texture atlas) would cut the per-load cost
 further but conflicts with greedy-meshed repeating UVs; not done.
+
+## v0.1.14 (2026-11-05): tile layers, whole-world export to an external SSD
+
+Target: the whole overworld (1 345 region files, 8.5 GB of .mca) on an external SSD
+(`/Volumes/T7_01`, exFAT, **128 KB clusters**, USB).
+
+* **One file per tile instead of per chunk.** ~1.3 M chunk files would each occupy ≥ 1 cluster (128 KB;
+  chunk layers average ~130 KB) and exFAT directories slow down with hundreds of thousands of entries.
+  LOD exports now write `chunks/r.X.Z/t.X.Z.usdc`: the 64 chunks of an 8×8 tile under `/Tile`
+  (`usd::chunk_into` writes a chunk prim into any SdfData). Region layers hold one payload prim per tile
+  (`/World/Chunks/t_X_Z` → stage `/World/Regions/r_X_Z/t_X_Z`). Chunks are meshed in parallel per
+  region as before, then the tile layers are written in parallel.
+  4096×4096: 6 719 files instead of ~65 k chunk layers, 84 s instead of 132 s (also less machine load),
+  9.2 GB on exFAT. Peak RSS 4.0 GB (a region's meshes are held until its tiles are written).
+* **Static LOD choice moves into the region layers** (overs inside each tile prim, composed only when the
+  tile is loaded). `lod_selection.usda` would have been ~400 MB of text for 1.3 M chunks.
+* **Plugin:** streams tile prims (one payload and one visibility opinion per tile instead of 64).
+  Same behaviour as v0.1.13: loads only while the camera rests, hides instead of unloading.
+  4096 area from the SSD: open (pxr, unloaded) 0.62 s; flight 960 blocks: frames 0.05–0.07 s; fill 24
+  tiles at rest: 25 ticks, ~0.5–0.9 s each.
+* `--format usda` only affects non-LOD exports; LOD tile layers are always USDC.
+
+### Whole overworld (v0.1.14, 2026-11-05) → /Volumes/T7_01/duerrer/v0.1.14_20261105-0910_whole-world-2
+
+`duerer export … --lod --lod-center=-240,-144` (no --region): 1 345 region files, 1 334 272 chunks requested,
+**907 449 exported**, 175 709 skipped (not fully generated), 0 errors. **1.63 billion** full-detail faces
+(LOD levels 374 M / 87 M / 19 M), 6 633 materials, 15 108 tiles, overview 19 M faces in 1 139 layers.
+**1 094 s (18.2 min)**, 829 chunks/s on 14 threads, peak RSS 5.0 GB, **127 GB** on the exFAT SSD.
+A first attempt stopped after 23 s when the SSD volume dropped out and remounted (USB or the FSKit exFAT
+driver; no error from duerer); the retry ran through. States without geometry: chain, decorated_pot,
+dragon_wall_head, end_portal, grass (legacy id), oxidized_copper_golem_statue, spruce_(wall_)hanging_sign.
+
+| (Storm, FrameRecorder 960 px) | 4096×4096 | whole world |
+|---|---|---|
+| open unloaded (pxr) | 0.62 s | 7.0 s (497 k prims) |
+| plugin init | <0.1 s | 0.22 s |
+| first frame, overview only | 1.5 s | 19.7 s (429 k overview meshes) |
+| frame while flying | 0.05–0.07 s | 0.12–0.17 s |
+| one tile load at rest | ~0.5–0.9 s | ~1.7–2.3 s |
+
+Bottleneck now: the overview has one mesh per material per tile (429 k draw items); Storm's per-change
+cost and the frame time scale with it. Next step: colour-only overview (one mesh per tile, per-face
+displayColor from the material's average colour, ~15 k meshes, no textures needed at 8-block cells).
