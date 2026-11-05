@@ -762,3 +762,12 @@ diagonal, 12° down; **high** 320 up, 250 blocks/s, 25° down; **turn** 360° in
   font rendering).
 * Textures > 16 px (signs with text, banners) are downscaled to 16 px in the atlas.
 * Measurement is on the 120 Hz built-in display; on a 60 Hz display all frames would present at 16.7 ms.
+
+## v0.2.1 additions (2026-11-05): Minecraft controls
+
+* Viewer controls follow Minecraft creative flight: captured mouse, horizontal WASD (looking up does not
+  climb), Space/Shift vertical, Ctrl or double-tap W sprint (×2, FOV ×1.1), velocity eases towards the
+  target (0.2 s horizontal, 0.08 s vertical), wheel scales the fly speed (1–5000 blocks/s, default 10.9).
+  F1 HUD, F2 screenshot (no exit), F3 LOD tint. Focus loss releases the mouse.
+* No ground / collision mode (always flying, no-clip like spectator). Simpler; flagged.
+* Bench unchanged (turn, 4096 cache, 3200×1800): 129.6 fps mean, GPU max 8.5 ms, cost > 16.7 ms: 0.

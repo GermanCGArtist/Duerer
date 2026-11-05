@@ -1,4 +1,4 @@
-# Dürer v0.2.0
+# Dürer v0.2.1
 
 Fast, multithreaded CLI that exports Minecraft Java worlds (1.18+, tested with 26.1.2 /
 DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) for Blender (Cycles).
@@ -10,7 +10,7 @@ Since v0.2.0 it also writes a GPU-ready cache for **`viewer`**, a real-time rast
 Requires Rust ≥ 1.96 (openusd's MSRV; tested with cargo 1.99.1).
 
 ```bash
-cd Versions/v0.2.0
+cd Versions/v0.2.1
 cargo build --release         # workspace: duerer (exporter) + viewer
 cp target/release/duerer target/release/viewer bin/
 cargo test --release -p duerer   # 52 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
@@ -146,14 +146,16 @@ instead of all arcs on `/World` makes loading chunks ~50× faster.
 ## Viewer
 
 ```bash
-cd Versions/v0.2.0
+cd Versions/v0.2.1
 duerer export <world> --out <out> --cache-only [--region=…]      # or --viewer-cache next to the USD export
 cargo run --release -p viewer -- <out>                            # <out> or <out>/viewer_cache
 ```
 
-Controls: **WASD** move, **Space/E** up, **Q/C** down, **Shift** ×5, **mouse wheel** speed,
-**right drag** or **Tab** (captured mouse) to look, **F1** tint by LOD level, **V** vsync on/off,
-**P** print the camera as `--pos/--look`, **Esc** release mouse / quit. The window title shows frame time
+Controls (Minecraft creative flight, since v0.2.1): the mouse is captured at start (click into the window to
+capture it again), **mouse** look, **WASD** move horizontally, **Space** up, **Shift** down, **Ctrl** or
+**double-tap W** sprint (×2, wider FOV), **mouse wheel** fly speed (default 10.9 blocks/s like Minecraft),
+**F1** hide the HUD, **F2** screenshot to `<cache>/screenshots/`, **F3** tint by LOD level, **V** vsync on/off,
+**P** print the camera as `--pos/--look`, **Esc** release mouse (again: quit; Cmd+Q also quits). The window title shows frame time
 (p50/p99), GPU time of the scene pass, draw calls, triangles, resident MB and pending loads; the graph in the
 bottom-left corner shows the last 240 frame times (lines at 16.7 and 33.3 ms), the white bar pending loads,
 the blue bar GPU memory use against the budget.

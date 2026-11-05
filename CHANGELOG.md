@@ -1,5 +1,11 @@
 # Dürer changelog
 
+## v0.2.1 (2026-11-05)
+
+* Viewer: Minecraft creative-flight controls (captured mouse, horizontal WASD, Space/Shift up/down,
+  Ctrl / double-tap W sprint with FOV kick, gliding velocity, wheel = fly speed), F1 HUD, F2 screenshot,
+  F3 LOD tint. No collision (always flying).
+
 ## v0.2.0 (2026-11-05)
 
 * New **real-time viewer** (`viewer/` crate, Rust + wgpu/Metal + winit; `cargo run --release -p viewer -- <cache>`):

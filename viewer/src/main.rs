@@ -4,8 +4,10 @@
 //!               [--size 1600x900] [--vsync off] [--bench low|high|turn|horizon|all [--bench-out f.json] [--bench-center x,z]]
 //!               [--pos x,y,z] [--look yaw,pitch] [--screenshot out.png [--after 5]] [--lod-tint]
 //!
-//! Controls: WASD move, Space/E up, Q/C down, Shift fast, mouse wheel speed, right drag or Tab to
-//! look, F1 tint by LOD level, V toggle vsync, P print camera, Esc quit.
+//! Controls (Minecraft creative flight): click into the window to capture the mouse, mouse look,
+//! WASD move horizontally, Space up, Shift down, Ctrl or double-tap W sprint, mouse wheel fly speed,
+//! F1 hide HUD, F2 screenshot (<cache>/screenshots/), F3 tint by LOD level, Esc release mouse
+//! (Esc again or Cmd+Q quit), V toggle vsync, P print camera.
 
 mod cache;
 
@@ -115,16 +117,29 @@ fn parse_args() -> Result<Args> {
 
 // ---------------------------------------------------------------- camera
 
+/// Minecraft creative flight speed (blocks/s); sprint doubles it, the mouse wheel scales it.
+const FLY_SPEED: f32 = 10.9;
+const VERTICAL_RATIO: f32 = 0.7;
+const GLIDE_H: f32 = 0.2;
+const GLIDE_V: f32 = 0.08;
+const SPRINT_FOV: f32 = 1.1;
+const DOUBLE_TAP: f32 = 0.3;
+
 struct Camera {
     pos: [f32; 3],
     yaw: f32,
     pitch: f32,
     speed: f32,
+    vel: [f32; 3],
 }
 
 impl Camera {
     fn forward(&self) -> [f32; 3] {
         [self.pitch.cos() * self.yaw.sin(), self.pitch.sin(), -self.pitch.cos() * self.yaw.cos()]
+    }
+    /// forward on the ground plane (Minecraft: W does not climb when looking up)
+    fn flat_forward(&self) -> [f32; 3] {
+        [self.yaw.sin(), 0.0, -self.yaw.cos()]
     }
     fn right(&self) -> [f32; 3] {
         [self.yaw.cos(), 0.0, self.yaw.sin()]
@@ -472,6 +487,11 @@ struct State {
     keys: std::collections::HashSet<KeyCode>,
     looking: bool,
     grabbed: bool,
+    sprint: bool,
+    last_w: Option<Instant>,
+    hud: bool,
+    shot_req: bool,
+    fov_now: f32,
     debug: bool,
     history: VecDeque<f32>,
     title_at: Instant,
@@ -490,7 +510,7 @@ impl State {
         let n = cache.nodes.len();
         let (lo, hi) = cache.extent;
         let center = [(lo[0] + hi[0]) / 2.0, 160.0, (lo[2] + hi[2]) / 2.0];
-        let mut cam = Camera { pos: args.pos.unwrap_or(center), yaw: 0.0, pitch: -0.35, speed: 40.0 };
+        let mut cam = Camera { pos: args.pos.unwrap_or(center), yaw: 0.0, pitch: -0.35, speed: FLY_SPEED, vel: [0.0; 3] };
         if let Some((y, p)) = args.look {
             cam.yaw = y.to_radians();
             cam.pitch = p.to_radians();
@@ -511,6 +531,11 @@ impl State {
             keys: Default::default(),
             looking: false,
             grabbed: false,
+            sprint: false,
+            last_w: None,
+            hud: true,
+            shot_req: false,
+            fov_now: args.fov,
             debug: args.lod_tint,
             history: VecDeque::new(),
             title_at: Instant::now(),
@@ -616,38 +641,53 @@ impl State {
         true
     }
 
+    /// Minecraft creative flight: horizontal WASD (normalised), Space/Shift vertical, sprint x2,
+    /// velocity eases towards the target (glide), FOV widens while sprinting.
     fn move_camera(&mut self, dt: f32) {
         let k = |c: KeyCode| self.keys.contains(&c);
-        let f = self.cam.forward();
+        let f = self.cam.flat_forward();
         let r = self.cam.right();
-        let mut v = [0.0f32; 3];
-        let mut add = |d: [f32; 3], s: f32| {
-            for i in 0..3 {
-                v[i] += d[i] * s;
-            }
-        };
+        let (mut fx, mut fz) = (0.0f32, 0.0f32);
         if k(KeyCode::KeyW) {
-            add(f, 1.0);
+            fz += 1.0;
         }
         if k(KeyCode::KeyS) {
-            add(f, -1.0);
+            fz -= 1.0;
         }
         if k(KeyCode::KeyD) {
-            add(r, 1.0);
+            fx += 1.0;
         }
         if k(KeyCode::KeyA) {
-            add(r, -1.0);
+            fx -= 1.0;
         }
-        if k(KeyCode::Space) || k(KeyCode::KeyE) {
-            add([0.0, 1.0, 0.0], 1.0);
+        let len = (fx * fx + fz * fz).sqrt().max(1.0);
+        let (fx, fz) = (fx / len, fz / len);
+        let mut up = 0.0f32;
+        if k(KeyCode::Space) {
+            up += 1.0;
         }
-        if k(KeyCode::KeyQ) || k(KeyCode::KeyC) {
-            add([0.0, 1.0, 0.0], -1.0);
+        if k(KeyCode::ShiftLeft) || k(KeyCode::ShiftRight) {
+            up -= 1.0;
         }
-        let boost = if k(KeyCode::ShiftLeft) || k(KeyCode::ShiftRight) { 5.0 } else { 1.0 };
+        if !k(KeyCode::KeyW) {
+            self.sprint = false;
+        }
+        let sprinting = self.sprint && k(KeyCode::KeyW);
+        let hs = self.cam.speed * if sprinting { 2.0 } else { 1.0 };
+        let vs = self.cam.speed * VERTICAL_RATIO;
+        let target = [(f[0] * fz + r[0] * fx) * hs, up * vs, (f[2] * fz + r[2] * fx) * hs];
+        let ah = 1.0 - (-dt / GLIDE_H).exp();
+        let av = 1.0 - (-dt / GLIDE_V).exp();
         for i in 0..3 {
-            self.cam.pos[i] += v[i] * self.cam.speed * boost * dt;
+            let a = if i == 1 { av } else { ah };
+            self.cam.vel[i] += (target[i] - self.cam.vel[i]) * a;
+            if self.cam.vel[i].abs() < 1e-3 * self.cam.speed {
+                self.cam.vel[i] = target[i];
+            }
+            self.cam.pos[i] += self.cam.vel[i] * dt;
         }
+        let fov_target = self.args.fov * if sprinting { SPRINT_FOV } else { 1.0 };
+        self.fov_now += (fov_target - self.fov_now) * (1.0 - (-dt / 0.08).exp());
     }
 
     fn frame(&mut self, el: &ActiveEventLoop) -> Result<()> {
@@ -708,9 +748,9 @@ impl State {
         // ---- LOD selection + culling ----
         let g = &self.gpu;
         let aspect = g.config.width as f32 / g.config.height as f32;
-        let vp = self.cam.viewproj(aspect, self.args.fov);
+        let vp = self.cam.viewproj(aspect, self.fov_now);
         let planes = frustum_planes(&vp);
-        let ppb_k = g.config.height as f32 / (2.0 * (self.args.fov.to_radians() / 2.0).tan());
+        let ppb_k = g.config.height as f32 / (2.0 * (self.fov_now.to_radians() / 2.0).tan());
         let thr = self.args.px;
         let cam = self.cam.pos;
         let mut draws: Vec<(f32, u32)> = Vec::new();
@@ -833,8 +873,8 @@ impl State {
                 self.stats.quads += n.qt as u64;
             }
         }
-        // overlay: frame-time graph, 1 bar per frame, lines at 16.7 / 33.3 ms
-        {
+        // overlay: frame-time graph, 1 bar per frame, lines at 16.7 / 33.3 ms (F1 hides it)
+        if self.hud {
             let (w, h) = (g.config.width as f32, g.config.height as f32);
             let sc = g.window.scale_factor() as f32;
             let (gx, gy, gw, gh) = (10.0 * sc, 10.0 * sc, 300.0 * sc, 80.0 * sc); // px, bottom-left
@@ -875,7 +915,17 @@ impl State {
             rp.draw(0..v.len() as u32, 0..1);
         }
         // screenshot
-        let shot = self.args.screenshot.clone().filter(|_| !self.shot_done && self.started.elapsed().as_secs_f32() >= self.args.after && g.copy_src);
+        let auto_shot = self.args.screenshot.clone().filter(|_| !self.shot_done && self.started.elapsed().as_secs_f32() >= self.args.after && g.copy_src);
+        let manual = auto_shot.is_none() && self.shot_req && g.copy_src;
+        self.shot_req = false;
+        let shot = if manual {
+            let dir = self.args.dir.join("screenshots");
+            std::fs::create_dir_all(&dir)?;
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            Some(dir.join(format!("shot_{}_{:03}.png", t.as_secs(), t.subsec_millis())))
+        } else {
+            auto_shot
+        };
         let readback = shot.as_ref().map(|_| {
             let (w, h) = (g.config.width, g.config.height);
             let bpr = (w * 4).div_ceil(256) * 256;
@@ -913,9 +963,11 @@ impl State {
             }
             img.save(&path)?;
             println!("screenshot: {} ({}x{}), {} draws, {:.1} M quads, pos {:?}", path.display(), w, h, self.stats.draws, self.stats.quads as f64 / 1e6, self.cam.pos);
-            self.shot_done = true;
-            if self.bench.is_none() {
-                el.exit();
+            if !manual {
+                self.shot_done = true;
+                if self.bench.is_none() {
+                    el.exit();
+                }
             }
         }
 
@@ -1054,7 +1106,13 @@ impl ApplicationHandler for App {
         let attrs = Window::default_attributes().with_title("Dürer viewer").with_inner_size(winit::dpi::LogicalSize::new(self.args.size.0, self.args.size.1));
         let r = el.create_window(attrs).map_err(anyhow::Error::from).and_then(|w| State::new(Arc::new(w), self.args.clone()));
         match r {
-            Ok(s) => self.state = Some(s),
+            Ok(mut s) => {
+                // Minecraft starts with the mouse captured
+                if s.bench.is_none() && s.args.screenshot.is_none() {
+                    s.set_grab(true);
+                }
+                self.state = Some(s)
+            }
             Err(e) => {
                 self.error = Some(e);
                 el.exit();
@@ -1085,11 +1143,17 @@ impl ApplicationHandler for App {
                                         el.exit()
                                     }
                                 }
-                                KeyCode::Tab => {
-                                    let g = !s.grabbed;
-                                    s.set_grab(g)
+                                KeyCode::F1 => s.hud = !s.hud,
+                                KeyCode::F2 => s.shot_req = true,
+                                KeyCode::F3 => s.debug = !s.debug,
+                                KeyCode::ControlLeft | KeyCode::ControlRight => s.sprint = true,
+                                KeyCode::KeyW => {
+                                    let now = Instant::now();
+                                    if s.last_w.is_some_and(|t| now.duration_since(t).as_secs_f32() < DOUBLE_TAP) {
+                                        s.sprint = true;
+                                    }
+                                    s.last_w = Some(now);
                                 }
-                                KeyCode::F1 => s.debug = !s.debug,
                                 KeyCode::KeyP => println!("--pos {:.1},{:.1},{:.1} --look {:.1},{:.1}", s.cam.pos[0], s.cam.pos[1], s.cam.pos[2], s.cam.yaw.to_degrees(), s.cam.pitch.to_degrees()),
                                 KeyCode::KeyV => {
                                     s.args.vsync = !s.args.vsync;
@@ -1105,15 +1169,20 @@ impl ApplicationHandler for App {
                     }
                 }
             }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } if !s.grabbed && s.bench.is_none() => s.set_grab(true),
             WindowEvent::MouseInput { state, button: MouseButton::Right, .. } => s.looking = state == ElementState::Pressed,
             WindowEvent::MouseWheel { delta, .. } => {
                 let d = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                 };
-                s.cam.speed = (s.cam.speed * 1.15f32.powf(d)).clamp(2.0, 5000.0);
+                s.cam.speed = (s.cam.speed * 1.15f32.powf(d)).clamp(1.0, 5000.0);
             }
-            WindowEvent::Focused(false) => s.keys.clear(),
+            WindowEvent::Focused(false) => {
+                s.keys.clear();
+                s.sprint = false;
+                s.set_grab(false);
+            }
             _ => {}
         }
     }

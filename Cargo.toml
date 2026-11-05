@@ -1,6 +1,6 @@
 [package]
 name = "duerer"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Fast multithreaded Minecraft Java (1.18+) to OpenUSD exporter"
 
