@@ -771,3 +771,44 @@ diagonal, 12° down; **high** 320 up, 250 blocks/s, 25° down; **turn** 360° in
   F1 HUD, F2 screenshot (no exit), F3 LOD tint. Focus loss releases the mouse.
 * No ground / collision mode (always flying, no-clip like spectator). Simpler; flagged.
 * Bench unchanged (turn, 4096 cache, 3200×1800): 129.6 fps mean, GPU max 8.5 ms, cost > 16.7 ms: 0.
+
+## v0.3.0 additions (2026-11-05): raster upgrade, glass fix, LOD cross-fade
+
+Requested after v0.2.1: upgrade the rasteriser first (RT later), fix artefacts with two or more glass layers,
+make LOD/tile switches less obvious (fade instead of hard switch).
+
+* **Glass artefacts:** cause was the transparent pass: sorted per node only, no back-face culling, plain alpha
+  blending → wrong order inside a node and doubled faces. Now weighted blended OIT (order-independent, no
+  sorting) and glass back faces culled (water keeps both sides). Simpler than per-quad sorting; trade-off:
+  colours of many overlapping layers are an approximation (no exact ordering).
+* **LOD cross-fade:** per node a visibility 0..1 and a direction. A node that appears because a parent or child
+  was drawn last frame fades in from 0, the replaced node fades out from 1 with the complementary dither mask
+  (interleaved gradient noise), in 0.35 s (`--fade`). Nodes that re-enter the view after culling appear
+  immediately. Typical flight: 6–14 nodes fading at a time.
+* **Deferred lighting:** first version lit in the opaque pass: shadow lookups per overdrawn fragment and no
+  hidden-surface removal on Apple GPUs (the pass uses discard) → 20 ms GPU. The G-buffer pass now only writes
+  albedo/normal/emission; lighting runs once per pixel.
+* **Shadow cost:** 15 M shadow quads per frame at first (more than the view). Fixes: casters at half the view's
+  detail (`SHADOW_LOD` 4), minimum cell size of 2 shadow texels per cascade, cascades only re-rendered when
+  their box drifted (static world), at most one far cascade per frame.
+* **wgpu bug found:** with auto layouts on Metal, bindings must be declared in increasing order, otherwise slots
+  are shuffled (shadow map bound to the emission slot; found with `MTL_DEBUG_LAYER=1`). Shadow bindings now
+  live in `shadow.wgsl`, appended last.
+* GPU timestamps now span the whole frame (shadow pass to tone map); on Apple GPUs consecutive frames overlap,
+  so "GPU" can exceed the frame interval (horizon segment). Frame intervals and CPU work are reliable.
+
+Bench (M4 Pro, 3200×1800, 120 Hz display, `/Volumes/T7_01/duerrer/v0.3.0_20261105-1712_raster-upgrade`):
+
+| cache | fx | low | high | turn | horizon | all: fps / p99 / max | > 33 ms |
+|---|---|---|---|---|---|---|---|
+| 4096 | all | 81.0 | 97.6 | 72.1 | 117.4 | 92.2 / 17.4 / 32.7 ms | 0 |
+| 4096 | none | 119.8 | 118.8 | 109.1 | 118.6 | 117.7 / 16.7 / 24.3 ms | 0 |
+| whole world (`--bench-center -240,-144`) | all | 60.1 | 59.7 | 59.5 | 103.5 | 69.4 / 20.8 / 42.6 ms | 2 |
+
+Effect cost (4096, turn, GPU before the deferred/drift changes): shadows +10 ms → +3–5 ms after, SSAO +2.8 ms
+(12 samples; now 8), bloom +1.4 ms. On the whole world the GPU frame is ~11–13 ms, so the 120 Hz display
+quantises to 16.7 ms (60 fps); on a 60 Hz display all segments run at 60.
+
+Open points: block light from torches/lamps (only emissive surfaces + bloom now; light spreading needs light
+data in the cache), per-vertex Minecraft-style AO (needs a cache change; SSAO instead), screen-space
+reflections on water (sky only), hybrid ray tracing (Metal RT outside wgpu) as the next step.

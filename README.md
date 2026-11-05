@@ -1,4 +1,4 @@
-# Dürer v0.2.1
+# Dürer v0.3.0
 
 Fast, multithreaded CLI that exports Minecraft Java worlds (1.18+, tested with 26.1.2 /
 DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) for Blender (Cycles).
@@ -10,7 +10,7 @@ Since v0.2.0 it also writes a GPU-ready cache for **`viewer`**, a real-time rast
 Requires Rust ≥ 1.96 (openusd's MSRV; tested with cargo 1.99.1).
 
 ```bash
-cd Versions/v0.2.1
+cd Versions/v0.3.0
 cargo build --release         # workspace: duerer (exporter) + viewer
 cp target/release/duerer target/release/viewer bin/
 cargo test --release -p duerer   # 52 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
@@ -146,7 +146,7 @@ instead of all arcs on `/World` makes loading chunks ~50× faster.
 ## Viewer
 
 ```bash
-cd Versions/v0.2.1
+cd Versions/v0.3.0
 duerer export <world> --out <out> --cache-only [--region=…]      # or --viewer-cache next to the USD export
 cargo run --release -p viewer -- <out>                            # <out> or <out>/viewer_cache
 ```
@@ -154,9 +154,11 @@ cargo run --release -p viewer -- <out>                            # <out> or <ou
 Controls (Minecraft creative flight, since v0.2.1): the mouse is captured at start (click into the window to
 capture it again), **mouse** look, **WASD** move horizontally, **Space** up, **Shift** down, **Ctrl** or
 **double-tap W** sprint (×2, wider FOV), **mouse wheel** fly speed (default 10.9 blocks/s like Minecraft),
-**F1** hide the HUD, **F2** screenshot to `<cache>/screenshots/`, **F3** tint by LOD level, **V** vsync on/off,
+**F1** hide the HUD, **F2** screenshot to `<cache>/screenshots/`, **F3** tint by LOD level, **F4** shadows on/off,
+**F6** ambient occlusion on/off, **F7** bloom on/off, **[ / ]** sun lower / higher, **Shift+[ / ]** turn the sun,
+**V** vsync on/off,
 **P** print the camera as `--pos/--look`, **Esc** release mouse (again: quit; Cmd+Q also quits). The window title shows frame time
-(p50/p99), GPU time of the scene pass, draw calls, triangles, resident MB and pending loads; the graph in the
+(p50/p99), GPU time of the frame, draw calls (view and shadows), nodes fading between levels, triangles, resident MB and pending loads; the graph in the
 bottom-left corner shows the last 240 frame times (lines at 16.7 and 33.3 ms), the white bar pending loads,
 the blue bar GPU memory use against the budget.
 
@@ -164,7 +166,9 @@ Options: `--px N` LOD threshold (a level is refined while one of its cells cover
 ±20 % hysteresis), `--mem-mb` GPU memory budget for node buffers (default 8192, LRU eviction),
 `--threads` loader threads (6), `--upload-mb` per-frame insert budget (64), `--size WxH` window (logical px),
 `--fov`, `--vsync off`, `--pos x,y,z --look yaw,pitch`, `--screenshot out.png [--after s]` (save one frame and exit),
-`--bench low|high|turn|all [--bench-out f.json]` (scripted flight, no vsync, prints frame/GPU/CPU percentiles).
+`--bench low|high|turn|horizon|all [--bench-out f.json]` (scripted flight, no vsync, prints frame/GPU/CPU percentiles),
+`--fade S` LOD cross-fade duration (0.35 s, 0 = hard switch), `--exposure X` (0.72), `--sun elevation,azimuth`
+(48,35 degrees), `--no-fx` or `--fx shadows,ao,bloom` (which effects start on).
 
 **Cache layout** (`viewer_cache/`, details in `src/vcache.rs`): `manifest.json` (levels, files, materials, one
 row per node), `tiles/r.X.Z.bin` (all tiles of a region at levels 0–3), `coarse.bin` (levels 4–8),
@@ -181,9 +185,22 @@ derivatives (nearest texel, no bleeding between tiles).
 hysteresis; a node is only refined once all its children are resident (else it is drawn and the children are
 requested by priority = projected cell size), so there are never holes or overlaps. Loader threads read +
 decompress + create the GPU buffer (wgpu devices are thread-safe), the render thread only swaps them in.
-Reverse-Z infinite projection, camera-relative positions, back-face culling for opaque geometry, cutout alpha
-test, transparent pass back-to-front per node (water alpha ≥ 0.72), sun + ambient + squared-exponential fog,
-emissive blocks shown full-bright.
+Reverse-Z infinite projection, camera-relative positions, back-face culling for opaque geometry.
+
+Frame (since v0.3.0, `viewer/src/render.rs`, shaders `common.wgsl` / `shader.wgsl` / `post.wgsl` / `shadow.wgsl`):
+1. **Sun shadows:** 4 cascades (24 / 80 / 280 / 1000 blocks, 2048² each), texel-snapped so they do not shimmer,
+   3×3 PCF, normal-offset bias. The world is static, so a cascade is only re-rendered when its box has drifted
+   (2 % for the nearest, at most one far cascade per frame); casters use a coarser level than the view.
+2. **G-buffer** (deferred): albedo, normal, emission + depth. The pass only fetches and alpha-tests.
+3. **SSAO** at half resolution (8 samples, normals from depth snapped to the block axes) + depth-aware blur.
+4. **Composite:** sun × shadow + sky/ground ambient × AO + emission, physically-inspired sky with sun disk,
+   squared-exponential fog towards the sky colour.
+5. **Transparency:** weighted blended order-independent transparency (glass, ice, water: any number of layers
+   without sorting artefacts); glass back faces culled like in Minecraft, water both sides with animated waves,
+   Fresnel sky reflection and sun glint.
+6. **Bloom** (6-level down/up chain) and **ACES tone mapping** with dithering.
+7. **LOD cross-fade:** when a level replaces another, both are drawn for 0.35 s with complementary dither
+   masks, so every pixel shows exactly one of them and the switch blends instead of popping.
 
 ## Tools
 

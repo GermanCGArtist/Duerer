@@ -41,6 +41,7 @@ pub struct Node {
     pub qt: u32,
     pub blob: Option<Blob>,
     pub children: Vec<u32>,
+    pub parent: u32,
 }
 
 pub struct Material {
@@ -84,7 +85,7 @@ impl Cache {
         let mut get = |nodes: &mut Vec<Node>, level: u32, x: i32, z: i32| -> u32 {
             *map.entry((level, x, z)).or_insert_with(|| {
                 let s = node_size(level);
-                nodes.push(Node { level, x, z, lo: [x as f32 * s, f32::MAX, z as f32 * s], hi: [(x + 1) as f32 * s, f32::MIN, (z + 1) as f32 * s], qo: 0, qt: 0, blob: None, children: Vec::new() });
+                nodes.push(Node { level, x, z, lo: [x as f32 * s, f32::MAX, z as f32 * s], hi: [(x + 1) as f32 * s, f32::MIN, (z + 1) as f32 * s], qo: 0, qt: 0, blob: None, children: Vec::new(), parent: u32::MAX });
                 nodes.len() as u32 - 1
             })
         };
@@ -118,6 +119,7 @@ impl Cache {
                 let p = get(&mut nodes, level, x, z);
                 if !nodes[p as usize].children.contains(&child) {
                     nodes[p as usize].children.push(child);
+                    nodes[child as usize].parent = p;
                 }
                 child = p;
             }

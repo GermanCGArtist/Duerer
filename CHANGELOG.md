@@ -1,5 +1,16 @@
 # Dürer changelog
 
+## v0.3.0 (2026-11-05)
+
+* Viewer rendering upgrade: deferred lighting, cascaded sun shadows (4 × 2048², re-rendered only when they
+  drift), SSAO, sky with sun, fog towards the sky colour, bloom, ACES tone mapping; water with waves, Fresnel
+  reflection and sun glint.
+* Glass with several layers: weighted blended order-independent transparency + back-face culling (was: sorted
+  per node, wrong order and doubled faces inside a node).
+* LOD switches cross-fade (dithered, 0.35 s, `--fade`) instead of popping.
+* Keys F4 / F6 / F7 toggle shadows / SSAO / bloom, [ ] move the sun; flags `--exposure`, `--sun`, `--no-fx`, `--fx`.
+* 4096×4096: 92 fps mean, no frame > 33 ms; whole world 59.5–103 fps per segment (GPU ~12 ms, 120 Hz display).
+
 ## v0.2.1 (2026-11-05)
 
 * Viewer: Minecraft creative-flight controls (captured mouse, horizontal WASD, Space/Shift up/down,

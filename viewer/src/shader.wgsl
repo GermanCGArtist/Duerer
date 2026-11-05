@@ -1,22 +1,18 @@
-struct Globals {
-    viewproj: mat4x4<f32>,   // camera-relative (no translation)
-    sun: vec4<f32>,          // xyz direction to the sun, w ambient
-    fog: vec4<f32>,          // rgb colour, w density (1/blocks)
-    params: vec4<f32>,       // x pages, y debug mode, z sun strength, w emission scale
-};
+// Dürer viewer, geometry passes: opaque G-buffer (direct light + ambient term), sun shadow maps,
+// weighted-blended order-independent transparency (glass, water), LOD cross-fade by dithering.
+// Shared helpers (Globals, sky, fog) are prepended from common.wgsl.
 
 struct Mat {
     a: vec4<f32>,            // kind, emit (-1 = self-lit albedo), has emission texture, 0
     color: vec4<f32>,
 };
 
-@group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var atlas: texture_2d_array<f32>;
 @group(0) @binding(2) var<storage, read> mats: array<Mat>;
 
 struct PC {
     origin: vec4<f32>,       // node origin relative to the camera, w = 1 / quantisation scale
-    info: vec4<f32>,         // x level
+    info: vec4<f32>,         // x level, y fade (+v: fading in / visible, -v: fading out), z cascade
 };
 var<push_constant> pc: PC;
 
@@ -39,6 +35,18 @@ fn vs(v: VIn) -> VOut {
     var o: VOut;
     let rel = pc.origin.xyz + vec3<f32>(v.p.xyz) * pc.origin.w;
     o.pos = g.viewproj * vec4<f32>(rel, 1.0);
+    o.uv = v.uv;
+    o.mat = v.p.w;
+    o.n = v.n.xyz;
+    o.rel = rel;
+    return o;
+}
+
+@vertex
+fn vs_shadow(v: VIn) -> VOut {
+    var o: VOut;
+    let rel = pc.origin.xyz + vec3<f32>(v.p.xyz) * pc.origin.w;
+    o.pos = g.shadow[u32(pc.info.z)] * vec4<f32>(rel, 1.0);
     o.uv = v.uv;
     o.mat = v.p.w;
     o.n = v.n.xyz;
@@ -78,52 +86,147 @@ fn fetch(uv: vec2<f32>, id: u32) -> Texel {
     return r;
 }
 
-fn shade(i: VOut, t: Texel) -> vec3<f32> {
-    let m = mats[i.mat];
-    let n = normalize(i.n);
-    let ndl = max(dot(n, g.sun.xyz), 0.0);
-    // a little directional variation so flat-lit sides stay readable
-    let side = 0.9 + 0.1 * abs(n.x) - 0.05 * abs(n.z);
-    var c = t.albedo.rgb * (g.sun.w * side + g.params.z * ndl);
-    if (m.a.y < 0.0) {
-        c = max(c, t.albedo.rgb);
-    } else if (m.a.y > 0.0 && m.a.z > 0.5) {
-        let e = textureLoad(atlas, t.coord, i32(t.page + u32(g.params.x)), t.lvl).rgb;
-        c = max(c, e * min(1.0, 0.5 + m.a.y * g.params.w));
+// LOD cross-fade: a node fading in keeps the pixels with noise < v, the node it replaces (fading
+// out with the same v) keeps the others, so every pixel shows exactly one level.
+fn fade_keep(p: vec2<f32>) -> bool {
+    let f = pc.info.y;
+    let n = ign(p);
+    if (f >= 0.0) {
+        return n < f;
     }
+    return n >= 1.0 + f;
+}
+
+fn debug_tint(c: vec3<f32>) -> vec3<f32> {
     if (g.params.y > 0.5) {
-        // debug: tint by level
         let l = pc.info.x;
         let tint = vec3<f32>(fract(l * 0.37 + 0.1), fract(l * 0.61 + 0.5), fract(l * 0.17 + 0.8));
-        c = mix(c, tint, 0.45);
+        return mix(c, tint, 0.45);
     }
-    let d = length(i.rel);
-    let f = 1.0 - exp(-(d * g.fog.w) * (d * g.fog.w));
-    return mix(c, g.fog.rgb, f);
+    return c;
+}
+
+struct GOut {
+    @location(0) albedo: vec4<f32>,  // linear albedo (sRGB target)
+    @location(1) normal: vec4<f32>,  // n * 0.5 + 0.5
+    @location(2) emis: vec4<f32>,    // emitted light (HDR)
+};
+
+// Deferred: the G-buffer pass only fetches and alpha-tests; sun, shadows, ambient and AO are
+// evaluated once per pixel in the composite (Apple GPUs lose hidden-surface removal with discard).
+@fragment
+fn fs_opaque(i: VOut) -> GOut {
+    if (!fade_keep(i.pos.xy)) {
+        discard;
+    }
+    let t = fetch(i.uv, i.mat);
+    let m = mats[i.mat];
+    let kind = u32(m.a.x);
+    if ((kind == 1u || kind == 5u) && t.albedo.a < 0.5) {
+        discard;
+    }
+    let albedo = debug_tint(t.albedo.rgb);
+    var e = vec3<f32>(0.0);
+    if (m.a.y < 0.0) {
+        e = albedo * g.params.w * 1.5;
+    } else if (m.a.y > 0.0 && m.a.z > 0.5) {
+        e = textureLoad(atlas, t.coord, i32(t.page + u32(g.params.x)), t.lvl).rgb * min(1.0, 0.5 + m.a.y) * g.params.w;
+    }
+    var o: GOut;
+    o.albedo = vec4<f32>(albedo, 1.0);
+    o.normal = vec4<f32>(normalize(i.n) * 0.5 + 0.5, 1.0);
+    o.emis = vec4<f32>(e, 1.0);
+    return o;
 }
 
 @fragment
-fn fs_opaque(i: VOut) -> @location(0) vec4<f32> {
+fn fs_shadow(i: VOut) {
     let t = fetch(i.uv, i.mat);
     let kind = u32(mats[i.mat].a.x);
     if ((kind == 1u || kind == 5u) && t.albedo.a < 0.5) {
         discard;
     }
-    return vec4<f32>(shade(i, t), 1.0);
+}
+
+// ---- transparency: weighted blended OIT (McGuire & Bavoil 2013) ----
+struct OitOut {
+    @location(0) accum: vec4<f32>,
+    @location(1) reveal: vec4<f32>,
+};
+
+fn water_normal(w: vec2<f32>) -> vec3<f32> {
+    let t = g.cam.w;
+    var dx = 0.0;
+    var dz = 0.0;
+    // a few travelling sine waves (gradient of the height field)
+    var k = array<vec4<f32>, 4>(
+        vec4<f32>(0.9, 0.4, 1.3, 0.030),
+        vec4<f32>(-0.5, 1.1, 1.7, 0.022),
+        vec4<f32>(1.7, -1.3, 2.3, 0.012),
+        vec4<f32>(-2.9, -2.1, 3.1, 0.008),
+    );
+    for (var j = 0; j < 4; j++) {
+        let ph = dot(k[j].xy, w) + t * k[j].z;
+        let a = k[j].w * cos(ph);
+        dx += a * k[j].x;
+        dz += a * k[j].y;
+    }
+    return normalize(vec3<f32>(-dx, 1.0, -dz));
 }
 
 @fragment
-fn fs_trans(i: VOut) -> @location(0) vec4<f32> {
+fn fs_trans(i: VOut, @builtin(front_facing) front: bool) -> OitOut {
+    if (!fade_keep(i.pos.xy)) {
+        discard;
+    }
     let t = fetch(i.uv, i.mat);
     let kind = u32(mats[i.mat].a.x);
+    // glass and other translucent blocks: back faces culled like in Minecraft (water: both sides)
+    if (kind != 3u && !front) {
+        discard;
+    }
+    var n = normalize(i.n);
+    if (!front) {
+        n = -n;
+    }
     var a = t.albedo.a;
+    let v = normalize(i.rel);
+    let albedo = debug_tint(t.albedo.rgb);
+    let ndl = max(dot(n, g.sun.xyz), 0.0);
+    var sh = 1.0;
+    if (ndl > 0.0) {
+        sh = shadow_at(i.rel, n);
+    }
+    var c = albedo * (g.sun_color.rgb * g.sun_color.w * ndl * sh + ambient(n));
+    var nn = n;
+    if (kind == 3u && n.y > 0.5) {
+        nn = water_normal((i.rel.xz + g.cam.xz));
+    }
+    let cosv = clamp(dot(-v, nn), 0.0, 1.0);
+    let fres = 0.02 + 0.98 * pow(1.0 - cosv, 5.0);
+    let r = reflect(v, nn);
+    var refl = sky(vec3<f32>(r.x, abs(r.y), r.z));
+    let spec = pow(max(dot(r, g.sun.xyz), 0.0), 400.0) * 40.0 * sh;
     if (kind == 3u) {
         a = max(a, 0.72);
+        let f = select(fres * 0.4, fres, n.y > 0.5);
+        c = mix(c, refl, f) + g.sun_color.rgb * spec;
+        a = mix(a, 1.0, f);
+    } else {
+        // glass: faint sky reflection, mostly at grazing angles
+        c = c + (refl * fres + g.sun_color.rgb * spec * 0.5) * a;
+        a = clamp(a + fres * 0.5, 0.0, 1.0);
     }
     if (a < 0.02) {
         discard;
     }
-    return vec4<f32>(shade(i, t), a);
+    c = apply_fog(c, i.rel);
+    let d = length(i.rel);
+    let w = clamp(a * 10.0 / (1e-5 + pow(d / 10.0, 2.0) + pow(d / 400.0, 6.0)), 1e-2, 3e3);
+    var o: OitOut;
+    o.accum = vec4<f32>(c * a, a) * w;
+    o.reveal = vec4<f32>(a);
+    return o;
 }
 
 // ---- overlay: frame-time graph (screen-space rectangles) ----

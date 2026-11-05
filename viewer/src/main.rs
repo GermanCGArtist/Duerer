@@ -3,21 +3,24 @@
 //! usage: viewer <cache dir> [--px 4] [--mem-mb 8192] [--upload-mb 64] [--threads 6]
 //!               [--size 1600x900] [--vsync off] [--bench low|high|turn|horizon|all [--bench-out f.json] [--bench-center x,z]]
 //!               [--pos x,y,z] [--look yaw,pitch] [--screenshot out.png [--after 5]] [--lod-tint]
+//!               [--fade 0.35] [--exposure 0.72] [--no-fx] [--sun elevation,azimuth]
 //!
 //! Controls (Minecraft creative flight): click into the window to capture the mouse, mouse look,
 //! WASD move horizontally, Space up, Shift down, Ctrl or double-tap W sprint, mouse wheel fly speed,
-//! F1 hide HUD, F2 screenshot (<cache>/screenshots/), F3 tint by LOD level, Esc release mouse
+//! F1 hide HUD, F2 screenshot (<cache>/screenshots/), F3 tint by LOD level, F4 shadows, F6 SSAO,
+//! F7 bloom, [ / ] sun lower / higher, Shift+[ / ] sun around, Esc release mouse
 //! (Esc again or Cmd+Q quit), V toggle vsync, P print camera.
 
 mod cache;
+mod render;
 
 use anyhow::{Context, Result};
 use cache::{cell_size, quant_scale, Cache, Loader};
+use render::{Globals, Gpu, OVert, Push};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
-use wgpu::util::DeviceExt;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -36,6 +39,10 @@ fn mul(a: &M4, b: &M4) -> M4 {
         }
     }
     r
+}
+
+fn translate(t: [f32; 3]) -> M4 {
+    [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [t[0], t[1], t[2], 1.0]]
 }
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -62,10 +69,15 @@ struct Args {
     fov: f32,
     lod_tint: bool,
     bench_center: Option<(f32, f32)>,
+    fade: f32,
+    exposure: f32,
+    fx: bool,
+    fx_list: Option<String>,
+    sun: (f32, f32),
 }
 
 fn parse_args() -> Result<Args> {
-    let mut a = Args { dir: PathBuf::new(), px: 4.0, mem_mb: 8192, upload_mb: 64, threads: 6, size: (1600, 900), vsync: true, bench: None, bench_out: None, pos: None, look: None, screenshot: None, after: 5.0, fov: 70.0, lod_tint: false, bench_center: None };
+    let mut a = Args { dir: PathBuf::new(), px: 4.0, mem_mb: 8192, upload_mb: 64, threads: 6, size: (1600, 900), vsync: true, bench: None, bench_out: None, pos: None, look: None, screenshot: None, after: 5.0, fov: 70.0, lod_tint: false, bench_center: None, fade: 0.35, exposure: 0.72, fx: true, fx_list: None, sun: (48.0, 35.0) };
     let mut it = std::env::args().skip(1);
     let mut dir = None;
     let floats = |s: &str| -> Result<Vec<f32>> { s.split(',').map(|v| v.trim().parse::<f32>().map_err(Into::into)).collect() };
@@ -96,12 +108,20 @@ fn parse_args() -> Result<Args> {
             "--screenshot" => a.screenshot = Some(val()?.into()),
             "--after" => a.after = val()?.parse()?,
             "--lod-tint" => a.lod_tint = true,
+            "--fade" => a.fade = val()?.parse()?,
+            "--exposure" => a.exposure = val()?.parse()?,
+            "--no-fx" => a.fx = false,
+            "--fx" => a.fx_list = Some(val()?),
+            "--sun" => {
+                let v = floats(&val()?)?;
+                a.sun = (v[0], v[1]);
+            }
             "--bench-center" => {
                 let v = floats(&val()?)?;
                 a.bench_center = Some((v[0], v[1]));
             }
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(9).map(|l| l.trim_start_matches("//!").trim_start_matches(' ')).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(10).map(|l| l.trim_start_matches("//!").trim_start_matches(' ')).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             _ if !s.starts_with("--") && dir.is_none() => dir = Some(PathBuf::from(&s)),
@@ -164,13 +184,99 @@ fn frustum_planes(vp: &M4) -> [[f32; 4]; 5] {
     [add(r3, r0, 1.0), add(r3, r0, -1.0), add(r3, r1, 1.0), add(r3, r1, -1.0), add(r3, r2, -1.0)]
 }
 
-fn box_visible(planes: &[[f32; 4]; 5], lo: [f32; 3], hi: [f32; 3]) -> bool {
+fn box_visible(planes: &[[f32; 4]], lo: [f32; 3], hi: [f32; 3]) -> bool {
     planes.iter().all(|p| {
         let x = if p[0] > 0.0 { hi[0] } else { lo[0] };
         let y = if p[1] > 0.0 { hi[1] } else { lo[1] };
         let z = if p[2] > 0.0 { hi[2] } else { lo[2] };
         p[0] * x + p[1] * y + p[2] * z + p[3] >= 0.0
     })
+}
+
+/// General 4x4 inverse (cofactors), column-major.
+fn inverse(m: &M4) -> M4 {
+    let a: [f64; 16] = std::array::from_fn(|i| m[i / 4][i % 4] as f64);
+    let mut inv = [0.0f64; 16];
+    inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
+    inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
+    inv[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] + a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
+    inv[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] - a[12] * a[5] * a[10] + a[12] * a[6] * a[9];
+    inv[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] - a[13] * a[2] * a[11] + a[13] * a[3] * a[10];
+    inv[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] + a[12] * a[2] * a[11] - a[12] * a[3] * a[10];
+    inv[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] - a[12] * a[1] * a[11] + a[12] * a[3] * a[9];
+    inv[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] + a[12] * a[1] * a[10] - a[12] * a[2] * a[9];
+    inv[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] + a[13] * a[2] * a[7] - a[13] * a[3] * a[6];
+    inv[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] - a[12] * a[2] * a[7] + a[12] * a[3] * a[6];
+    inv[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] + a[12] * a[1] * a[7] - a[12] * a[3] * a[5];
+    inv[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] - a[12] * a[1] * a[6] + a[12] * a[2] * a[5];
+    inv[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] - a[9] * a[2] * a[7] + a[9] * a[3] * a[6];
+    inv[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] + a[8] * a[2] * a[7] - a[8] * a[3] * a[6];
+    inv[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] - a[8] * a[1] * a[7] + a[8] * a[3] * a[5];
+    inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] + a[8] * a[1] * a[6] - a[8] * a[2] * a[5];
+    let det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
+    let k = if det.abs() > 1e-30 { 1.0 / det } else { 0.0 };
+    std::array::from_fn(|c| std::array::from_fn(|r| (inv[c * 4 + r] * k) as f32))
+}
+
+/// Far distance of each shadow cascade (blocks from the camera).
+const CASCADE_FAR: [f32; 4] = [24.0, 80.0, 280.0, 1000.0];
+/// Shadow casters use a coarser level than the view (pixel threshold factor).
+const SHADOW_LOD: f32 = 4.0;
+/// Shadow boxes reach this far beyond their sphere towards the sun (casters outside the view).
+const SHADOW_REACH: f64 = 420.0;
+
+struct Cascade {
+    m: M4,
+    center: [f64; 3],
+    planes: Vec<[f32; 4]>,
+    far: f32,
+    r: f32,
+}
+
+/// Stable cascaded shadow maps: one bounding sphere per slice [0, far] of the view, texel-snapped
+/// in light space; matrices are camera-relative like the view.
+fn cascades(cam: &Camera, sun: [f32; 3], aspect: f32, fov_deg: f32) -> Vec<Cascade> {
+    let l = [sun[0] as f64, sun[1] as f64, sun[2] as f64];
+    let lx = {
+        let v = [l[2], 0.0, -l[0]];
+        let n = (v[0] * v[0] + v[2] * v[2]).sqrt().max(1e-9);
+        [v[0] / n, 0.0, v[2] / n]
+    };
+    let ly = [l[1] * lx[2] - l[2] * lx[1], l[2] * lx[0] - l[0] * lx[2], l[0] * lx[1] - l[1] * lx[0]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let p = [cam.pos[0] as f64, cam.pos[1] as f64, cam.pos[2] as f64];
+    let f = cam.forward();
+    let tv = (fov_deg as f64).to_radians() / 2.0;
+    let tv = tv.tan();
+    let th = tv * aspect as f64;
+    let size = render::SHADOW_SIZE as f64;
+    CASCADE_FAR
+        .iter()
+        .map(|&far| {
+            let far = far as f64;
+            let c = [p[0] + f[0] as f64 * far * 0.5, p[1] + f[1] as f64 * far * 0.5, p[2] + f[2] as f64 * far * 0.5];
+            let r = ((far * 0.5).powi(2) + (far * th).powi(2) + (far * tv).powi(2)).sqrt();
+            let texel = 2.0 * r / size;
+            let cx = (dot(c, lx) / texel).floor() * texel;
+            let cy = (dot(c, ly) / texel).floor() * texel;
+            let cz = dot(c, l);
+            let (ox, oy, oz) = (cx - dot(p, lx), cy - dot(p, ly), cz - dot(p, l));
+            let e = SHADOW_REACH;
+            let span = 2.0 * r + e;
+            let rows = [
+                [lx[0] / r, lx[1] / r, lx[2] / r, -ox / r],
+                [ly[0] / r, ly[1] / r, ly[2] / r, -oy / r],
+                [-l[0] / span, -l[1] / span, -l[2] / span, (r + e + oz) / span],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            let m: M4 = std::array::from_fn(|col| std::array::from_fn(|row| rows[row][col] as f32));
+            let rw = |i: usize| -> [f32; 4] { std::array::from_fn(|k| rows[i][k] as f32) };
+            let add = |a: [f32; 4], b: [f32; 4], s: f32| -> [f32; 4] { std::array::from_fn(|k| a[k] + s * b[k]) };
+            let (r0, r1, r2, r3) = (rw(0), rw(1), rw(2), rw(3));
+            let planes = vec![add(r3, r0, 1.0), add(r3, r0, -1.0), add(r3, r1, 1.0), add(r3, r1, -1.0), r2, add(r3, r2, -1.0)];
+            Cascade { m, center: c, planes, far: far as f32, r: r as f32 }
+        })
+        .collect()
 }
 
 fn box_distance(lo: [f32; 3], hi: [f32; 3]) -> f32 {
@@ -187,257 +293,6 @@ fn box_distance(lo: [f32; 3], hi: [f32; 3]) -> f32 {
         d2 += v * v;
     }
     d2.sqrt()
-}
-
-// ---------------------------------------------------------------- GPU state
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct Globals {
-    viewproj: M4,
-    sun: [f32; 4],
-    fog: [f32; 4],
-    params: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct Push {
-    origin: [f32; 4],
-    info: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct OVert {
-    p: [f32; 2],
-    c: [f32; 4],
-}
-
-const VERTEX_BYTES: u64 = 20;
-const FOG_RGB: [f32; 3] = [0.62, 0.75, 0.93];
-
-struct Gpu {
-    window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
-    device: Arc<wgpu::Device>,
-    queue: wgpu::Queue,
-    config: wgpu::SurfaceConfiguration,
-    depth: wgpu::TextureView,
-    opaque: wgpu::RenderPipeline,
-    trans: wgpu::RenderPipeline,
-    overlay: wgpu::RenderPipeline,
-    bind: wgpu::BindGroup,
-    globals: wgpu::Buffer,
-    index: wgpu::Buffer,
-    overlay_buf: wgpu::Buffer,
-    pages: u32,
-    copy_src: bool,
-    timer: Timer,
-}
-
-/// GPU time of the scene pass via timestamp queries; slots are read back a few frames later.
-struct Timer {
-    slots: Vec<TimerSlot>,
-    next: usize,
-    period_ns: f32,
-}
-
-struct TimerSlot {
-    qs: wgpu::QuerySet,
-    resolve: wgpu::Buffer,
-    read: wgpu::Buffer,
-    state: Arc<std::sync::atomic::AtomicU8>, // 0 free, 1 in flight, 2 mapped
-}
-
-impl Timer {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, enabled: bool) -> Timer {
-        let slots = if enabled {
-            (0..4)
-                .map(|_| TimerSlot {
-                    qs: device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: 2 }),
-                    resolve: device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }),
-                    read: device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false }),
-                    state: Arc::new(std::sync::atomic::AtomicU8::new(0)),
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        Timer { slots, next: 0, period_ns: queue.get_timestamp_period() }
-    }
-    fn collect(&mut self, device: &wgpu::Device) -> Option<f32> {
-        use std::sync::atomic::Ordering::*;
-        device.poll(wgpu::Maintain::Poll);
-        let mut out = None;
-        for s in &self.slots {
-            if s.state.load(Acquire) == 2 {
-                {
-                    let d = s.read.slice(..).get_mapped_range();
-                    let a = u64::from_le_bytes(d[0..8].try_into().unwrap());
-                    let b = u64::from_le_bytes(d[8..16].try_into().unwrap());
-                    if b > a {
-                        out = Some((b - a) as f32 * self.period_ns / 1e6);
-                    }
-                }
-                s.read.unmap();
-                s.state.store(0, Release);
-            }
-        }
-        out
-    }
-    /// free slot for this frame, if any
-    fn take(&mut self) -> Option<usize> {
-        let n = self.slots.len();
-        (0..n).map(|i| (self.next + i) % n.max(1)).find(|&i| self.slots[i].state.load(std::sync::atomic::Ordering::Acquire) == 0).inspect(|&i| self.next = (i + 1) % n)
-    }
-}
-
-fn depth_view(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
-    device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: Some("depth"),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        })
-        .create_view(&Default::default())
-}
-
-fn quad_indices(quads: u32) -> Vec<u32> {
-    let mut v = Vec::with_capacity(quads as usize * 6);
-    for q in 0..quads {
-        let b = q * 4;
-        v.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
-    }
-    v
-}
-
-impl Gpu {
-    fn new(window: Arc<Window>, cache: &Cache, args: &Args) -> Result<Gpu> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::PRIMARY, ..Default::default() });
-        let surface = instance.create_surface(window.clone())?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: Some(&surface), force_fallback_adapter: false })).context("no GPU adapter")?;
-        println!("adapter: {:?}", adapter.get_info());
-        let limits = wgpu::Limits { max_push_constant_size: 32, ..adapter.limits() };
-        let ts = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
-        let feats = wgpu::Features::PUSH_CONSTANTS | if ts { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: None, required_features: feats, required_limits: limits, memory_hints: wgpu::MemoryHints::Performance }, None))?;
-        let size = window.inner_size();
-        let caps = surface.get_capabilities(&adapter);
-        let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
-        let copy_src = caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | if copy_src { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
-            format,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode: if args.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync },
-            desired_maximum_frame_latency: 2,
-            alpha_mode: caps.alpha_modes[0],
-            view_formats: vec![],
-        };
-        surface.configure(&device, &config);
-        let depth = depth_view(&device, config.width, config.height);
-
-        // atlas
-        let t = Instant::now();
-        let atlas = cache::read_atlas(&args.dir)?;
-        let ps = atlas.tile * atlas.per_row;
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("atlas"),
-            size: wgpu::Extent3d { width: ps, height: ps, depth_or_array_layers: atlas.pages * 2 },
-            mip_level_count: atlas.mips,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        for (m, data) in atlas.levels.iter().enumerate() {
-            let s = ps >> m;
-            queue.write_texture(
-                wgpu::ImageCopyTexture { texture: &tex, mip_level: m as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                data,
-                wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(4 * s), rows_per_image: Some(s) },
-                wgpu::Extent3d { width: s, height: s, depth_or_array_layers: atlas.pages * 2 },
-            );
-        }
-        let tex_view = tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-        println!("atlas: {} materials, {} pages, {:.0} ms", cache.materials.len(), atlas.pages, t.elapsed().as_secs_f64() * 1e3);
-
-        let mats: Vec<[f32; 8]> = cache.materials.iter().map(|m| [m.kind as f32, m.emit, if m.emit > 0.0 { 1.0 } else { 0.0 }, 0.0, m.color[0], m.color[1], m.color[2], 1.0]).collect();
-        let mat_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("materials"), contents: bytemuck::cast_slice(&mats), usage: wgpu::BufferUsages::STORAGE });
-        let globals = device.create_buffer(&wgpu::BufferDescriptor { label: Some("globals"), size: std::mem::size_of::<Globals>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: None,
-            entries: &[
-                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
-                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }, count: None },
-                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-            ],
-        });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&tex_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: mat_buf.as_entire_binding() },
-            ],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[&bgl], push_constant_ranges: &[wgpu::PushConstantRange { stages: wgpu::ShaderStages::VERTEX_FRAGMENT, range: 0..32 }] });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shader"), source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()) });
-        let attrs = wgpu::vertex_attr_array![0 => Uint16x4, 1 => Snorm8x4, 2 => Float32x2];
-        let vlayout = wgpu::VertexBufferLayout { array_stride: VERTEX_BYTES, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs };
-        let mk = |fs: &str, blend: Option<wgpu::BlendState>, write: bool| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(fs),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState { module: &shader, entry_point: "vs", buffers: &[vlayout.clone()], compilation_options: Default::default() },
-                fragment: Some(wgpu::FragmentState { module: &shader, entry_point: fs, targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })], compilation_options: Default::default() }),
-                primitive: wgpu::PrimitiveState { cull_mode: if fs == "fs_opaque" { Some(wgpu::Face::Back) } else { None }, ..Default::default() },
-                depth_stencil: Some(wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: write, depth_compare: wgpu::CompareFunction::GreaterEqual, stencil: Default::default(), bias: Default::default() }),
-                multisample: Default::default(),
-                multiview: None,
-                cache: None,
-            })
-        };
-        let opaque = mk("fs_opaque", None, true);
-        let trans = mk("fs_trans", Some(wgpu::BlendState::ALPHA_BLENDING), false);
-        let olayout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[], push_constant_ranges: &[] });
-        let oattrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4];
-        let overlay = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("overlay"),
-            layout: Some(&olayout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_overlay", buffers: &[wgpu::VertexBufferLayout { array_stride: 24, step_mode: wgpu::VertexStepMode::Vertex, attributes: &oattrs }], compilation_options: Default::default() },
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: "fs_overlay", targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })], compilation_options: Default::default() }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview: None,
-            cache: None,
-        });
-        let index = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("quad indices"), contents: bytemuck::cast_slice(&quad_indices(cache.max_quads.max(1))), usage: wgpu::BufferUsages::INDEX });
-        let overlay_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("overlay"), size: 24 * 6 * 512, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let timer = Timer::new(&device, &queue, ts);
-        println!("GPU timestamps: {ts}");
-        Ok(Gpu { window, surface, device: Arc::new(device), queue, config, depth, opaque, trans, overlay, bind, globals, index, overlay_buf, pages: atlas.pages, copy_src, timer })
-    }
-
-    fn resize(&mut self, w: u32, h: u32) {
-        if w == 0 || h == 0 {
-            return;
-        }
-        self.config.width = w;
-        self.config.height = h;
-        self.surface.configure(&self.device, &self.config);
-        self.depth = depth_view(&self.device, w, h);
-    }
 }
 
 // ---------------------------------------------------------------- streaming state
@@ -460,6 +315,9 @@ struct FrameStats {
     pending: u32,
     resident_mb: f32,
     level_mix: [u32; 9],
+    fading: u32,
+    shadow_draws: u32,
+    shadow_quads: u64,
 }
 
 struct Bench {
@@ -492,6 +350,19 @@ struct State {
     hud: bool,
     shot_req: bool,
     fov_now: f32,
+    /// LOD cross-fade per node: visibility 0..1, direction, last frame it was drawn
+    fade: Vec<f32>,
+    fade_in: Vec<bool>,
+    drawn_frame: Vec<u64>,
+    prev_drawn: Vec<u32>,
+    fx_shadows: bool,
+    /// per cascade: matrix, far, radius, camera position it was rendered at
+    shadow_m: [Option<(M4, f32, f32, [f32; 3], [f64; 3])>; render::CASCADES],
+    shadow_sun: [f32; 3],
+    fx_ao: bool,
+    fx_bloom: bool,
+    /// sun elevation / azimuth in degrees
+    sun: (f32, f32),
     debug: bool,
     history: VecDeque<f32>,
     title_at: Instant,
@@ -536,6 +407,16 @@ impl State {
             hud: true,
             shot_req: false,
             fov_now: args.fov,
+            fade: vec![0.0; n],
+            fade_in: vec![true; n],
+            drawn_frame: vec![u64::MAX; n],
+            prev_drawn: Vec::new(),
+            shadow_m: [None; render::CASCADES],
+            shadow_sun: [0.0; 3],
+            fx_shadows: args.fx && args.fx_list.as_ref().is_none_or(|l| l.contains("shadows")),
+            fx_ao: args.fx && args.fx_list.as_ref().is_none_or(|l| l.contains("ao")),
+            fx_bloom: args.fx && args.fx_list.as_ref().is_none_or(|l| l.contains("bloom")),
+            sun: args.sun,
             debug: args.lod_tint,
             history: VecDeque::new(),
             title_at: Instant::now(),
@@ -639,6 +520,47 @@ impl State {
             b.last_seg = name;
         }
         true
+    }
+
+    fn sun_dir(&self) -> [f32; 3] {
+        let (e, a) = (self.sun.0.to_radians(), self.sun.1.to_radians());
+        [e.cos() * a.sin(), e.sin(), e.cos() * a.cos()]
+    }
+
+    /// Was a parent / ancestor or a child of this node drawn in frame `f` (a LOD transition)?
+    fn lod_neighbour_drawn(&self, id: u32, f: u64) -> bool {
+        let nodes = &self.cache.nodes;
+        let mut p = nodes[id as usize].parent;
+        while p != u32::MAX {
+            if self.drawn_frame[p as usize] == f {
+                return true;
+            }
+            p = nodes[p as usize].parent;
+        }
+        nodes[id as usize].children.iter().any(|&c| self.drawn_frame[c as usize] == f || nodes[c as usize].children.iter().any(|&cc| self.drawn_frame[cc as usize] == f))
+    }
+
+    /// Shadow casters of one cascade: resident nodes in its box, level chosen by camera distance
+    /// (coarser than the view), no load requests.
+    fn shadow_select(&self, planes: &[[f32; 4]], cam: [f32; 3], ppb_k: f32, thr: f32, min_cell: f32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut stack: Vec<u32> = self.cache.roots.clone();
+        while let Some(id) = stack.pop() {
+            let n = &self.cache.nodes[id as usize];
+            let (lo, hi) = (sub(n.lo, cam), sub(n.hi, cam));
+            if !box_visible(planes, lo, hi) {
+                continue;
+            }
+            let d = box_distance(lo, hi).max(0.01);
+            if n.level > 0 && cell_size(n.level - 1) >= min_cell && cell_size(n.level) * ppb_k / d > thr && n.children.iter().all(|&c| self.resident[c as usize].is_some() || self.cache.nodes[c as usize].blob.is_none()) {
+                stack.extend_from_slice(&n.children);
+                continue;
+            }
+            if n.qo > 0 && self.resident[id as usize].is_some() {
+                out.push(id);
+            }
+        }
+        out
     }
 
     /// Minecraft creative flight: horizontal WASD (normalised), Space/Shift vertical, sprint x2,
@@ -746,14 +668,13 @@ impl State {
         self.stats.upload_ms = t_up.elapsed().as_secs_f32() * 1e3;
 
         // ---- LOD selection + culling ----
-        let g = &self.gpu;
-        let aspect = g.config.width as f32 / g.config.height as f32;
+        let aspect = self.gpu.config.width as f32 / self.gpu.config.height as f32;
         let vp = self.cam.viewproj(aspect, self.fov_now);
         let planes = frustum_planes(&vp);
-        let ppb_k = g.config.height as f32 / (2.0 * (self.fov_now.to_radians() / 2.0).tan());
+        let ppb_k = self.gpu.config.height as f32 / (2.0 * (self.fov_now.to_radians() / 2.0).tan());
         let thr = self.args.px;
         let cam = self.cam.pos;
-        let mut draws: Vec<(f32, u32)> = Vec::new();
+        let mut sel: Vec<(f32, u32)> = Vec::new();
         let mut wanted: Vec<(f32, u32)> = Vec::new();
         let mut stack: Vec<u32> = self.cache.roots.clone();
         while let Some(id) = stack.pop() {
@@ -784,11 +705,55 @@ impl State {
                 }
             }
             if n.blob.is_some() {
-                draws.push((d, id));
+                sel.push((d, id));
             }
         }
         // prefetch: the parents' siblings are not needed; request in priority order
         self.loader.request(wanted);
+
+        // ---- LOD cross-fade: new levels dither in while the replaced ones dither out ----
+        let step = if self.args.fade > 0.0 { dt.min(0.1) / self.args.fade } else { 1.0 };
+        let prev = self.frame.wrapping_sub(1);
+        let mut draws: Vec<(f32, u32, f32)> = Vec::with_capacity(sel.len() + 64);
+        for &(d, id) in &sel {
+            let i = id as usize;
+            if self.drawn_frame[i] != prev {
+                // appearing: fade only when it replaces another level (not after culling)
+                self.fade[i] = if self.lod_neighbour_drawn(id, prev) { 0.0 } else { 1.0 };
+            }
+            self.fade_in[i] = true;
+            self.fade[i] = (self.fade[i] + step).min(1.0);
+            self.drawn_frame[i] = self.frame;
+            draws.push((d, id, self.fade[i]));
+        }
+        let mut fading_out = 0u32;
+        for id in std::mem::take(&mut self.prev_drawn) {
+            let i = id as usize;
+            if self.drawn_frame[i] == self.frame || self.resident[i].is_none() {
+                continue;
+            }
+            let n = &self.cache.nodes[i];
+            let (lo, hi) = (sub(n.lo, cam), sub(n.hi, cam));
+            if !box_visible(&planes, lo, hi) {
+                continue;
+            }
+            self.fade_in[i] = false;
+            self.fade[i] -= step;
+            if self.fade[i] <= 0.0 {
+                self.fade[i] = 0.0;
+                continue;
+            }
+            self.drawn_frame[i] = self.frame;
+            self.last_used[i] = self.frame;
+            fading_out += 1;
+            draws.push((box_distance(lo, hi).max(0.01), id, -self.fade[i]));
+        }
+        self.prev_drawn = draws.iter().map(|d| d.1).collect();
+        self.stats.fading = fading_out;
+        if std::env::var("DV_DEBUG").is_ok() && self.frame % 60 == 0 {
+            let fin = draws.iter().filter(|d| d.2 > 0.0 && d.2 < 1.0).count();
+            eprintln!("fade: {} fading in, {} fading out, {} drawn", fin, fading_out, draws.len());
+        }
 
         // ---- eviction (LRU over nodes not visited for a while) ----
         if self.frame % 30 == 0 && self.resident_bytes > self.args.mem_mb << 20 {
@@ -806,13 +771,82 @@ impl State {
             }
         }
 
+        // ---- sun shadow cascades ----
+        let sun = self.sun_dir();
+        let casc = cascades(&self.cam, sun, aspect, self.fov_now);
+        // The world is static, so a cascade stays valid until its box has drifted (camera moved or
+        // turned): re-render the nearest cascade when it drifted 2 %, and at most one of the
+        // far ones per frame (the most drifted, above 4 %). A cascade keeps the matrix it was
+        // rendered with, so an older map stays consistent.
+        let mut shadow_draws: Vec<(usize, Vec<u32>)> = Vec::new();
+        if self.fx_shadows {
+            let sun_moved = self.shadow_sun != sun;
+            self.shadow_sun = sun;
+            let drift = |i: usize, c: &Cascade| -> f64 {
+                match &self.shadow_m[i] {
+                    Some(st) if !sun_moved && st.1 == c.far => {
+                        let d = [c.center[0] - st.4[0], c.center[1] - st.4[1], c.center[2] - st.4[2]];
+                        (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / c.r as f64
+                    }
+                    _ => f64::INFINITY,
+                }
+            };
+            let mut due: Vec<usize> = Vec::new();
+            if drift(0, &casc[0]) > 0.02 {
+                due.push(0);
+            }
+            let far = (1..casc.len()).map(|i| (drift(i, &casc[i]), i)).filter(|d| d.0 > 0.04).max_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, i)) = far {
+                due.push(i);
+            }
+            // first frames / sun change: everything
+            for i in 0..casc.len() {
+                if self.shadow_m[i].is_none() || sun_moved {
+                    if !due.contains(&i) {
+                        due.push(i);
+                    }
+                }
+            }
+            for i in due {
+                let c = &casc[i];
+                let texel = 2.0 * c.r / render::SHADOW_SIZE as f32;
+                shadow_draws.push((i, self.shadow_select(&c.planes, cam, ppb_k, thr * SHADOW_LOD, texel * 2.0)));
+                self.shadow_m[i] = Some((c.m, c.far, c.r, cam, c.center));
+            }
+            if std::env::var("DV_DEBUG").is_ok() && self.frame % 120 == 0 {
+                let q: Vec<String> = shadow_draws.iter().map(|(ci, l)| format!("c{} {} draws {:.1} M quads", ci, l.len(), l.iter().map(|&i| self.cache.nodes[i as usize].qo as f64).sum::<f64>() / 1e6)).collect();
+                eprintln!("shadow cascades: {}", q.join(" | "));
+            }
+        }
+
         // ---- render ----
         draws.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let g = &self.gpu;
+        let (sw, sh) = (g.config.width as f32, g.config.height as f32);
+        let mut shadow_m = [[[0.0f32; 4]; 4]; render::CASCADES];
+        let (mut far, mut rad) = ([0.0f32; 4], [0.0f32; 4]);
+        for i in 0..render::CASCADES {
+            if let Some((m, f, r, at, _)) = self.shadow_m[i] {
+                // stored relative to the camera it was rendered at: shift to the current one
+                shadow_m[i] = mul(&m, &translate(sub(cam, at)));
+                far[i] = if self.fx_shadows { f } else { 0.0 };
+                rad[i] = r;
+            }
+        }
+        let wrap = |x: f32| (x as f64).rem_euclid(2048.0) as f32;
         let globals = Globals {
             viewproj: vp,
-            sun: { let s = [0.35f32, 0.85, 0.4]; let l = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt(); [s[0] / l, s[1] / l, s[2] / l, 0.5] },
-            fog: [FOG_RGB[0], FOG_RGB[1], FOG_RGB[2], 1.0 / 6000.0],
-            params: [self.gpu.pages as f32, if self.debug { 1.0 } else { 0.0 }, 0.6, 0.25],
+            inv_viewproj: inverse(&vp),
+            shadow: shadow_m,
+            sun: [sun[0], sun[1], sun[2], 0.55],
+            sun_color: [1.0, 0.93, 0.82, 2.2],
+            cam: [wrap(cam[0]), cam[1], wrap(cam[2]), self.started.elapsed().as_secs_f32()],
+            params: [g.pages as f32, if self.debug { 1.0 } else { 0.0 }, 0.0, 3.0],
+            cascades: far,
+            cascade_r: rad,
+            misc: [render::SHADOW_SIZE as f32, self.args.exposure, if self.fx_bloom { 0.05 } else { 0.0 }, if self.fx_ao { 1.0 } else { 0.0 }],
+            screen: [sw, sh, 1.0 / sw, 1.0 / sh],
+            fog: [1.0 / 7000.0, 1.0, 0.0, 0.0],
         };
         let tslot = self.gpu.timer.take();
         let g = &self.gpu;
@@ -829,50 +863,118 @@ impl State {
         self.stats.acquire_ms = t_acq.elapsed().as_secs_f32() * 1e3;
         let view = frame.texture.create_view(&Default::default());
         let mut enc = g.device.create_command_encoder(&Default::default());
-        let push = |n: &cache::Node| -> Push {
+        let ts_begin = |i: usize| wgpu::RenderPassTimestampWrites { query_set: &g.timer.slots[i].qs, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: None };
+        let ts_end = |i: usize| wgpu::RenderPassTimestampWrites { query_set: &g.timer.slots[i].qs, beginning_of_pass_write_index: None, end_of_pass_write_index: Some(1) };
+        let push = |n: &cache::Node, fade: f32, cascade: f32| -> Push {
             let s = cache::node_size(n.level);
             let o = [n.x as f32 * s - cam[0], self.cache.y_origin - cam[1], n.z as f32 * s - cam[2], 1.0 / quant_scale(n.level)];
-            Push { origin: o, info: [n.level as f32, 0.0, 0.0, 0.0] }
+            Push { origin: o, info: [n.level as f32, fade, cascade, 0.0] }
         };
-        {
-            let sky = [FOG_RGB[0] as f64, FOG_RGB[1] as f64, FOG_RGB[2] as f64];
+        let mut first_ts = tslot;
+        // shadow maps
+        for (ci, list) in shadow_draws.iter() {
+            let ci = *ci;
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("scene"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: sky[0], g: sky[1], b: sky[2], a: 1.0 }), store: wgpu::StoreOp::Store } })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &g.depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }), stencil_ops: None }),
-                timestamp_writes: tslot.map(|i| wgpu::RenderPassTimestampWrites { query_set: &g.timer.slots[i].qs, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: Some(1) }),
+                label: Some("shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &g.shadow_layers[ci], depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                timestamp_writes: first_ts.take().map(ts_begin),
+                occlusion_query_set: None,
+            });
+            rp.set_pipeline(&g.shadow);
+            rp.set_bind_group(0, &g.bind, &[]);
+            rp.set_index_buffer(g.index.slice(..), wgpu::IndexFormat::Uint32);
+            for &id in list {
+                let n = &self.cache.nodes[id as usize];
+                let Some(r) = &self.resident[id as usize] else { continue };
+                rp.set_push_constants(wgpu::ShaderStages::VERTEX_FRAGMENT, 0, bytemuck::bytes_of(&push(n, 1.0, ci as f32)));
+                rp.set_vertex_buffer(0, r.buf.slice(..));
+                rp.draw_indexed(0..n.qo * 6, 0, 0..1);
+                self.stats.shadow_draws += 1;
+                self.stats.shadow_quads += n.qo as u64;
+            }
+        }
+        // opaque G-buffer
+        {
+            let clear0 = wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store };
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("opaque"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment { view: &g.t.albedo, resolve_target: None, ops: clear0 }),
+                    Some(wgpu::RenderPassColorAttachment { view: &g.t.normal, resolve_target: None, ops: clear0 }),
+                    Some(wgpu::RenderPassColorAttachment { view: &g.t.emis, resolve_target: None, ops: clear0 }),
+                ],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &g.t.depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                timestamp_writes: first_ts.take().map(ts_begin),
                 occlusion_query_set: None,
             });
             rp.set_bind_group(0, &g.bind, &[]);
+            rp.set_bind_group(1, &g.bind_shadow, &[]);
             rp.set_index_buffer(g.index.slice(..), wgpu::IndexFormat::Uint32);
             rp.set_pipeline(&g.opaque);
-            for &(_, id) in &draws {
+            for &(_, id, fade) in &draws {
                 let n = &self.cache.nodes[id as usize];
                 let Some(r) = &self.resident[id as usize] else { continue };
                 self.stats.level_mix[n.level as usize] += 1;
                 if n.qo == 0 {
                     continue;
                 }
-                rp.set_push_constants(wgpu::ShaderStages::VERTEX_FRAGMENT, 0, bytemuck::bytes_of(&push(n)));
+                rp.set_push_constants(wgpu::ShaderStages::VERTEX_FRAGMENT, 0, bytemuck::bytes_of(&push(n, fade, 0.0)));
                 rp.set_vertex_buffer(0, r.buf.slice(..));
                 rp.draw_indexed(0..n.qo * 6, 0, 0..1);
                 self.stats.draws += 1;
                 self.stats.quads += n.qo as u64;
             }
-            rp.set_pipeline(&g.trans);
-            for &(_, id) in draws.iter().rev() {
-                let n = &self.cache.nodes[id as usize];
-                let Some(r) = &self.resident[id as usize] else { continue };
-                if n.qt == 0 {
-                    continue;
+        }
+        // SSAO (half res) + blur
+        if self.fx_ao {
+            g.full_pass(&mut enc, "ssao", &g.t.ao, None, &g.post.ssao, &g.t.bg_ssao, None);
+            g.full_pass(&mut enc, "ao blur", &g.t.ao_blur, None, &g.post.blur, &g.t.bg_blur, None);
+        }
+        g.full_pass(&mut enc, "composite", &g.t.hdr, None, &g.post.composite, &g.t.bg_composite, None);
+        // transparent: weighted blended OIT
+        let any_trans = draws.iter().any(|d| self.cache.nodes[d.1 as usize].qt > 0);
+        if any_trans {
+            {
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("oit"),
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment { view: &g.t.accum, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
+                        Some(wgpu::RenderPassColorAttachment { view: &g.t.reveal, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store } }),
+                    ],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &g.t.depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                rp.set_bind_group(0, &g.bind, &[]);
+                rp.set_bind_group(1, &g.bind_shadow, &[]);
+                rp.set_index_buffer(g.index.slice(..), wgpu::IndexFormat::Uint32);
+                rp.set_pipeline(&g.trans);
+                for &(_, id, fade) in &draws {
+                    let n = &self.cache.nodes[id as usize];
+                    let Some(r) = &self.resident[id as usize] else { continue };
+                    if n.qt == 0 {
+                        continue;
+                    }
+                    rp.set_push_constants(wgpu::ShaderStages::VERTEX_FRAGMENT, 0, bytemuck::bytes_of(&push(n, fade, 0.0)));
+                    rp.set_vertex_buffer(0, r.buf.slice(..));
+                    rp.draw_indexed(0..n.qt * 6, (n.qo * 4) as i32, 0..1);
+                    self.stats.draws += 1;
+                    self.stats.quads += n.qt as u64;
                 }
-                rp.set_push_constants(wgpu::ShaderStages::VERTEX_FRAGMENT, 0, bytemuck::bytes_of(&push(n)));
-                rp.set_vertex_buffer(0, r.buf.slice(..));
-                rp.draw_indexed(0..n.qt * 6, (n.qo * 4) as i32, 0..1);
-                self.stats.draws += 1;
-                self.stats.quads += n.qt as u64;
+            }
+            g.full_pass(&mut enc, "oit resolve", &g.t.hdr, None, &g.post.resolve, &g.t.bg_resolve, None);
+        }
+        // bloom: downsample chain, then add each level onto the next larger one
+        if self.fx_bloom {
+            for i in 0..render::BLOOM_LEVELS {
+                g.full_pass(&mut enc, "bloom down", &g.t.bloom[i], None, &g.post.down, &g.t.bg_down[i], None);
+            }
+            for i in (0..render::BLOOM_LEVELS - 1).rev() {
+                g.full_pass(&mut enc, "bloom up", &g.t.bloom[i], None, &g.post.up, &g.t.bg_up[i], None);
             }
         }
+        g.full_pass(&mut enc, "tonemap", &view, Some(wgpu::Color::BLACK), &g.post.tonemap, &g.t.bg_tonemap, tslot.map(ts_end));
         // overlay: frame-time graph, 1 bar per frame, lines at 16.7 / 33.3 ms (F1 hides it)
         if self.hud {
             let (w, h) = (g.config.width as f32, g.config.height as f32);
@@ -979,20 +1081,24 @@ impl State {
             h.sort_by(|a, b| a.total_cmp(b));
             let p = |q: f32| h[((h.len() - 1) as f32 * q) as usize];
             g.window.set_title(&format!(
-                "Dürer viewer | {:.1} ms (p50 {:.1}, p99 {:.1}), GPU {:.1} ms | {} draws, {:.1} M tris | {:.0} MB resident, {} pending | ({:.0}, {:.0}, {:.0}) speed {:.0}{}",
+                "Dürer viewer | {:.1} ms (p50 {:.1}, p99 {:.1}), GPU {:.1} ms | {} draws, {:.1} M tris, shadows {} draws {:.1} M tris, {} fading | {:.0} MB resident, {} pending | ({:.0}, {:.0}, {:.0}) speed {:.0}{}{}",
                 self.stats.dt_ms,
                 p(0.5),
                 p(0.99),
                 self.stats.gpu_ms,
                 self.stats.draws,
                 self.stats.quads as f64 * 2.0 / 1e6,
+                self.stats.shadow_draws,
+                self.stats.shadow_quads as f64 * 2.0 / 1e6,
+                self.stats.fading,
                 self.stats.resident_mb,
                 self.stats.pending,
                 self.cam.pos[0],
                 self.cam.pos[1],
                 self.cam.pos[2],
                 self.cam.speed,
-                if self.debug { " | LOD tint" } else { "" }
+                if self.debug { " | LOD tint" } else { "" },
+                format!(" | fx{}{}{}", if self.fx_shadows { " shadows" } else { "" }, if self.fx_ao { " ao" } else { "" }, if self.fx_bloom { " bloom" } else { "" })
             ));
         }
         Ok(())
@@ -1146,6 +1252,18 @@ impl ApplicationHandler for App {
                                 KeyCode::F1 => s.hud = !s.hud,
                                 KeyCode::F2 => s.shot_req = true,
                                 KeyCode::F3 => s.debug = !s.debug,
+                                KeyCode::F4 => s.fx_shadows = !s.fx_shadows,
+                                KeyCode::F6 => s.fx_ao = !s.fx_ao,
+                                KeyCode::F7 => s.fx_bloom = !s.fx_bloom,
+                                KeyCode::BracketLeft | KeyCode::BracketRight => {
+                                    let d = if k == KeyCode::BracketLeft { -5.0 } else { 5.0 };
+                                    if s.keys.contains(&KeyCode::ShiftLeft) || s.keys.contains(&KeyCode::ShiftRight) {
+                                        s.sun.1 = (s.sun.1 + d).rem_euclid(360.0);
+                                    } else {
+                                        s.sun.0 = (s.sun.0 + d).clamp(5.0, 90.0);
+                                    }
+                                    println!("sun: elevation {:.0}, azimuth {:.0}", s.sun.0, s.sun.1);
+                                }
                                 KeyCode::ControlLeft | KeyCode::ControlRight => s.sprint = true,
                                 KeyCode::KeyW => {
                                     let now = Instant::now();
