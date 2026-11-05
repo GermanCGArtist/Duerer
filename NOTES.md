@@ -1,4 +1,4 @@
-# Dürer v0.1.12 – Notes
+# Dürer v0.1.13 – Notes
 
 (Earlier notes carried over; version additions at the end.)
 
@@ -579,3 +579,37 @@ visible. **Fix (LOD exports):**
 | move 1000 blocks | – | 13 steps, 1.8 s |
 
 Non-LOD exports keep the reference layout unchanged.
+
+## v0.1.13 (2026-11-05): fluid navigation while streaming
+
+User report on v0.1.12: opens fast, but moving the camera is very laggy. Measured with Storm
+(UsdAppUtils.FrameRecorder, 960 px; includes ~0.03 s readback) on the 4096×4096 export:
+
+| | v0.1.12 | v0.1.13 shared materials | + load only at rest |
+|---|---|---|---|
+| prims per loaded chunk | 324 | 82 | 82 |
+| Hydra materials | one per chunk × material (~46 k for 24 tiles) | 2 065 shared | 2 065 shared |
+| first frame, 24 tiles loaded | 24.2 s | 10.3 s | (filled while resting) |
+| static frame | 0.10 s | 0.08 s | 0.06 s |
+| plugin step when tiles change | 7.4 s | 0.8 s | 0.01 s |
+| frame after a tile change | 67 s (22 unloads + 2 loads) | 31 s | – |
+| unload / load one tile (frame) | – | 2.7 s / 0.7 s | not while moving |
+| flight, 960 blocks in 60 ticks | – | frames 2.3–9.2 s | **0.05–0.08 s, 0/60 > 0.3 s** |
+| fill 24 tiles at rest | – | – | 25 ticks × ~0.7 s |
+
+Causes and fixes:
+1. **Per-chunk material copies** (v0.1.12 `Looks`, needed because bindings across a payload are dropped):
+   ~240 extra prims per chunk (inherited shader networks) and one Hydra material per chunk and material,
+   which Storm cannot batch. Now meshes inherit `/World/Materials/_bind_<mat>`, a class holding only the
+   binding relationship; the inherited target composes unchanged (global class), materials are shared.
+2. **Loads/unloads are expensive in Storm, visibility is cheap.** Each change of the loaded set costs a
+   roughly fixed ~0.4–0.7 s (16 chunks 0.48 s, 64 chunks 0.71 s: draw batches over the whole scene are
+   rebuilt), unloading a tile ~2.7 s. The plugin therefore: hides far tiles instead of unloading them
+   (unload only above 3× the budget, farthest first, one per tick, never while moving), loads only while
+   the camera rests (no translation ≥ 1 block, no rotation/zoom change since the last tick), one whole tile
+   per tick, invisible until complete, then swaps overview → chunks in one cheap visibility change.
+
+Remaining: while the camera rests and tiles fill in, the view updates at ~1.5 fps until the budget is
+loaded (~18 s for 24 tiles); flying beyond the loaded area shows the overview until you stop. Fewer prims
+per chunk (e.g. one mesh per chunk level with all materials via a texture atlas) would cut the per-load cost
+further but conflicts with greedy-meshed repeating UVs; not done.

@@ -241,18 +241,21 @@ mod data {
         }
     }
     /// One mesh prim at `mp` (an absolute prim path, possibly inside a variant).
-    pub fn mesh(d: &mut Data, mp: &str, mat: &Material, m: &MeshBuf, binding: &str) -> Result<()> {
+    /// `binding`: Some(scope) = `rel material:binding = <scope/mat>`; None = inherit the binding class
+    /// `/World/Materials/_bind_<mat>` (see `BIND_CLASS`).
+    pub fn mesh(d: &mut Data, mp: &str, mat: &Material, m: &MeshBuf, binding: Option<&str>) -> Result<()> {
         let mpath = sp(mp)?;
         prim(d, &mpath, "Mesh");
         let mut api = ListOp::<Token>::default();
         api.prepended_items = vec![Token::from("MaterialBindingAPI")];
         set(d, &mpath, "apiSchemas", Value::TokenListOp(api));
-        set(
-            d,
-            &mpath,
-            "propertyChildren",
-            toks(&["extent", "faceVertexCounts", "faceVertexIndices", "points", "primvars:normals", "primvars:normals:indices", "primvars:st", "primvars:st:indices", "primvars:displayColor", "subdivisionScheme", "material:binding"]),
-        );
+        let mut props = vec!["extent", "faceVertexCounts", "faceVertexIndices", "points", "primvars:normals", "primvars:normals:indices", "primvars:st", "primvars:st:indices", "primvars:displayColor", "subdivisionScheme"];
+        if binding.is_some() {
+            props.push("material:binding");
+        } else {
+            set(d, &mpath, "inheritPaths", Value::PathListOp(ListOp::explicit([sp(&format!("/World/Materials/{BIND_CLASS}{}", mat.name))?])));
+        }
+        set(d, &mpath, "propertyChildren", toks(&props));
         let (lo, hi) = m.extent();
         let a = |n: &str| sp(&format!("{mp}.{n}"));
         attr(d, &a("extent")?, "float3[]", v3(&[lo, hi]), None, false);
@@ -266,37 +269,24 @@ mod data {
         attr(d, &a("primvars:st:indices")?, "int[]", ints(&m.sti), None, false);
         attr(d, &a("primvars:displayColor")?, "color3f[]", v3(&[mat.color]), Some("constant"), false);
         attr(d, &a("subdivisionScheme")?, "token", tok("none"), None, true);
-        let rel = a("material:binding")?;
-        d.create_spec(rel.clone(), SpecType::Relationship);
-        set(d, &rel, "targetPaths", Value::PathListOp(ListOp::explicit([sp(&format!("{binding}/{}", mat.name))?])));
-        set(d, &rel, "variability", Value::Variability(Variability::Uniform));
-        Ok(())
-    }
-    /// `<cpath>/Looks/<mat>` Materials that inherit `/World/Materials/<mat>` (see `LOOKS`).
-    pub fn looks(d: &mut Data, cpath: &str, names: &[&str]) -> Result<()> {
-        let lp = format!("{cpath}/Looks");
-        let l = sp(&lp)?;
-        prim(d, &l, "Scope");
-        set(d, &l, "primChildren", toks(names));
-        for n in names {
-            let mp = sp(&format!("{lp}/{n}"))?;
-            prim(d, &mp, "Material");
-            set(d, &mp, "inheritPaths", Value::PathListOp(ListOp::explicit([sp(&format!("/World/Materials/{n}"))?])));
+        if let Some(binding) = binding {
+            let rel = a("material:binding")?;
+            d.create_spec(rel.clone(), SpecType::Relationship);
+            set(d, &rel, "targetPaths", Value::PathListOp(ListOp::explicit([sp(&format!("{binding}/{}", mat.name))?])));
+            set(d, &rel, "variability", Value::Variability(Variability::Uniform));
         }
         Ok(())
     }
 }
 
-/// LOD exports load chunks as payloads (`<chunk layer></World/Chunks/c_X_Z>`). Relationship targets
-/// outside the payload's prim are dropped by USD, so chunk meshes bind to chunk-local Materials in
-/// `Looks` that inherit `/World/Materials/<mat>` (inherit arcs to paths outside the payload act as
-/// global classes and pick up the shared material, including the Cycles overrides).
-fn look_names<'a>(variants: &[Variant<'a>]) -> Vec<&'a str> {
-    let mut v: Vec<&str> = variants.iter().flat_map(|x| x.1.iter().map(|(m, _)| m.name.as_str())).collect();
-    v.sort();
-    v.dedup();
-    v
-}
+/// LOD exports load chunks as payloads (`<chunk layer></World/Chunks/c_X_Z>`). USD drops relationship
+/// targets outside the payload's prim, so a direct `material:binding = </World/Materials/x>` would be
+/// lost. Instead each mesh *inherits* the class `/World/Materials/_bind_<mat>` (written into
+/// materials.usda), which holds the binding: inherit arcs to paths outside a payload/reference act as
+/// global classes, and the class's relationship target composes unchanged. Shared materials, one
+/// extra arc per mesh (v0.1.12 used chunk-local Material copies: ~4x the prims and one Hydra material
+/// per chunk and material, which made streaming slow).
+pub const BIND_CLASS: &str = "_bind_";
 
 /// The chunk layer as openusd SdfData, field for field what openusd's USDA parser produces
 /// from `chunk_text` (same spec types, field names, value types, child order; -0.0 written as 0
@@ -335,7 +325,7 @@ pub fn chunk_data(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
         let names: Vec<&str> = variants[0].1.iter().map(|(m, _)| m.name.as_str()).collect();
         set(&mut d, &c, "primChildren", toks(&names));
     } else {
-        set(&mut d, &c, "primChildren", toks(&["Looks", "Lod", "LodDistance"]));
+        set(&mut d, &c, "primChildren", toks(&["Lod", "LodDistance"]));
     }
     set(&mut d, &c, "propertyChildren", toks(&["xformOp:translate", "xformOpOrder"]));
     attr(&mut d, &sp(&format!("{cpath}.xformOp:translate"))?, "double3", Value::Vec3d(Vec3d { x: (cx * 16) as f64, y: 0.0, z: (cz * 16) as f64 }), None, false);
@@ -343,13 +333,11 @@ pub fn chunk_data(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
 
     if variants.len() == 1 {
         for (mat, m) in &variants[0].1 {
-            mesh(&mut d, &format!("{cpath}/{}", mat.name), mat, m, "/World/Materials")?;
+            mesh(&mut d, &format!("{cpath}/{}", mat.name), mat, m, Some("/World/Materials"))?;
         }
     } else {
         // UsdLod: LOD root "Lod" whose children are the LOD items (index 0 = full detail),
         // plus a distance heuristic. Legacy renderers see only the visible default item.
-        looks(&mut d, &cpath, &look_names(variants))?;
-        let bind = format!("{cpath}/Looks");
         let lp = format!("{cpath}/Lod");
         let lpath = sp(&lp)?;
         prim(&mut d, &lpath, "Xform");
@@ -377,7 +365,7 @@ pub fn chunk_data(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
                 attr(&mut d, &sp(&format!("{ip}.visibility"))?, "token", tok("invisible"), None, false);
             }
             for (mat, m) in meshes {
-                mesh(&mut d, &format!("{ip}/{}", mat.name), mat, m, &bind)?;
+                mesh(&mut d, &format!("{ip}/{}", mat.name), mat, m, None)?;
             }
         }
         let hp = format!("{cpath}/LodDistance");
@@ -391,9 +379,10 @@ pub fn chunk_data(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
     Ok(d)
 }
 
-fn mesh_text(s: &mut String, mat: &Material, m: &MeshBuf, binding: &str) {
+fn mesh_text(s: &mut String, mat: &Material, m: &MeshBuf, binding: Option<&str>) {
     let (lo, hi) = m.extent();
-    let _ = write!(s, "\n            def Mesh \"{}\" (\n                prepend apiSchemas = [\"MaterialBindingAPI\"]\n            )\n            {{\n", mat.name);
+    let inh = if binding.is_none() { format!("                inherits = </World/Materials/{BIND_CLASS}{}>\n", mat.name) } else { String::new() };
+    let _ = write!(s, "\n            def Mesh \"{}\" (\n                prepend apiSchemas = [\"MaterialBindingAPI\"]\n{inh}            )\n            {{\n", mat.name);
     s.push_str("                float3[] extent = ");
     vec3s(s, &[lo, hi]);
     s.push_str("\n                int[] faceVertexCounts = ");
@@ -413,7 +402,10 @@ fn mesh_text(s: &mut String, mat: &Material, m: &MeshBuf, binding: &str) {
     let c = mat.color;
     let _ = write!(s, "\n                color3f[] primvars:displayColor = [({}, {}, {})] (\n                    interpolation = \"constant\"\n                )\n", c[0], c[1], c[2]);
     s.push_str("                uniform token subdivisionScheme = \"none\"\n");
-    let _ = write!(s, "                rel material:binding = <{binding}/{}>\n            }}\n", mat.name);
+    if let Some(binding) = binding {
+        let _ = writeln!(s, "                rel material:binding = <{binding}/{}>", mat.name);
+    }
+    s.push_str("            }\n");
 }
 
 /// Chunk layer as USDA text (the reference for `chunk_data`).
@@ -436,15 +428,10 @@ pub fn chunk_text(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
     );
     if variants.len() == 1 {
         for (mat, m) in &variants[0].1 {
-            mesh_text(&mut s, mat, m, "/World/Materials");
+            mesh_text(&mut s, mat, m, Some("/World/Materials"));
         }
     } else {
-        s.push_str("\n            def Scope \"Looks\"\n            {\n");
-        for n in look_names(variants) {
-            let _ = write!(s, "                def Material \"{n}\" (\n                    inherits = </World/Materials/{n}>\n                )\n                {{\n                }}\n");
-        }
-        s.push_str("            }\n");
-        let bind = format!("/World/Chunks/{name}/Looks");
+
         let _ = write!(s, "\n            def Xform \"Lod\" (\n                prepend apiSchemas = [\"LODRootAPI\"]\n            )\n            {{\n                int lod:default:index = 0\n                rel lod:heuristics = </World/Chunks/{name}/LodDistance>\n");
         for (i, (vname, meshes)) in variants.iter().enumerate() {
             let _ = writeln!(s, "\n                def Xform \"{vname}\"\n                {{");
@@ -452,7 +439,7 @@ pub fn chunk_text(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
                 s.push_str("                    token visibility = \"invisible\"\n");
             }
             for (mat, m) in meshes {
-                mesh_text(&mut s, mat, m, &bind);
+                mesh_text(&mut s, mat, m, None);
             }
             s.push_str("                }\n");
         }
@@ -519,14 +506,7 @@ pub fn write_overview_layer(path: &Path, tiles: &[OverviewTile]) -> Result<u64> 
     let ov = sp("/World/Overview")?;
     prim(&mut d, &ov, "Scope");
     let names: Vec<String> = tiles.iter().map(|t| format!("t_{}_{}", prim_coord(t.0), prim_coord(t.1))).collect();
-    let mut children = vec!["Looks"];
-    children.extend(names.iter().map(|s| s.as_str()));
-    set(&mut d, &ov, "primChildren", toks(&children));
-    // referenced at /World/Overview/r_X_Z: bind to layer-local Looks (see `look_names`)
-    let mut looks_list: Vec<&str> = tiles.iter().flat_map(|t| t.4.iter().map(|(m, _)| m.name.as_str())).collect();
-    looks_list.sort();
-    looks_list.dedup();
-    looks(&mut d, "/World/Overview", &looks_list)?;
+    set(&mut d, &ov, "primChildren", toks(&names.iter().map(|s| s.as_str()).collect::<Vec<_>>()));
     for (t, name) in tiles.iter().zip(&names) {
         let tp = format!("/World/Overview/{name}");
         let tpath = sp(&tp)?;
@@ -542,7 +522,7 @@ pub fn write_overview_layer(path: &Path, tiles: &[OverviewTile]) -> Result<u64> 
         attr(&mut d, &sp(&format!("{tp}.xformOp:translate"))?, "double3", Value::Vec3d(Vec3d { x: o, y: 0.0, z: oz }), None, false);
         attr(&mut d, &sp(&format!("{tp}.xformOpOrder"))?, "token[]", toks(&["xformOp:translate"]), None, true);
         for (mat, m) in &t.4 {
-            mesh(&mut d, &format!("{tp}/{}", mat.name), mat, m, "/World/Overview/Looks")?;
+            mesh(&mut d, &format!("{tp}/{}", mat.name), mat, m, None)?;
         }
     }
     let usdc = openusd::sdf::LayerRegistry::find_by_id("usdc").ok_or_else(|| anyhow::anyhow!("openusd: no usdc format"))?;
@@ -667,14 +647,15 @@ pub fn write_cycles_materials(path: &Path, mats: &[Material], water_opacity: f32
     Ok(s.len() as u64)
 }
 
-pub fn write_materials(path: &Path, mats: &[Material], water_opacity: f32) -> Result<u64> {
+/// `bind_classes`: also write `class "_bind_<mat>"` holding `material:binding` (LOD/payload exports).
+pub fn write_materials(path: &Path, mats: &[Material], water_opacity: f32, bind_classes: bool) -> Result<u64> {
     let mut s = String::new();
     header(&mut s, "");
     s.push_str("def Xform \"World\"\n{\n    def Scope \"Materials\"\n    {\n");
     // Sorted by name: creation order depends on which chunk a parallel loader saw first.
     let mut mats: Vec<&Material> = mats.iter().collect();
     mats.sort_by(|a, b| a.name.cmp(&b.name));
-    for m in mats {
+    for m in &mats {
         let base = format!("/World/Materials/{}", m.name);
         let _ = write!(s, "        def Material \"{}\"\n        {{\n            token outputs:surface.connect = <{base}/PreviewSurface.outputs:surface>\n\n", m.name);
         s.push_str("            def Shader \"PreviewSurface\"\n            {\n                uniform token info:id = \"UsdPreviewSurface\"\n");
@@ -733,6 +714,15 @@ pub fn write_materials(path: &Path, mats: &[Material], water_opacity: f32) -> Re
             );
         }
         s.push_str("        }\n\n");
+    }
+    if bind_classes {
+        for m in &mats {
+            let _ = write!(
+                s,
+                "        class \"{BIND_CLASS}{n}\" (\n            prepend apiSchemas = [\"MaterialBindingAPI\"]\n        )\n        {{\n            rel material:binding = </World/Materials/{n}>\n        }}\n\n",
+                n = m.name
+            );
+        }
     }
     s.push_str("    }\n}\n");
     std::fs::write(path, &s)?;

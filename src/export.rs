@@ -456,7 +456,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
     }
 
     let mats = &baker.mats;
-    total_bytes += usd::write_materials(&o.out.join("materials.usda"), &mats.list, o.water_opacity)?;
+    total_bytes += usd::write_materials(&o.out.join("materials.usda"), &mats.list, o.water_opacity, o.lod)?;
     total_bytes += usd::write_cycles_materials(&o.out.join("materials_cycles.usda"), &mats.list, o.water_opacity)?;
     {
         // Sun + sky (UsdLux) so viewers do not fall back to a flat camera headlight. UsdLux units:

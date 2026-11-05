@@ -39,7 +39,7 @@ class _Live(object):
         return self.switcher
 
     def _camera(self, api):
-        """(position, vertical fov in degrees, viewport height in px) or None."""
+        """(position, vertical fov in degrees, viewport height in px, view matrix) or None."""
         from pxr import Gf
 
         try:
@@ -50,32 +50,36 @@ class _Live(object):
             return None
         p = cam.frustum.GetPosition()
         fov = cam.GetFieldOfView(Gf.Camera.FOVVertical)
-        return (p[0], p[1], p[2]), fov, max(1, api.viewportSize[1])
+        m = cam.transform
+        rot = tuple(round(m[i][j], 3) for i in range(3) for j in range(3))
+        return (p[0], p[1], p[2]), fov, max(1, api.viewportSize[1]), rot
 
     def tick(self, api, force=False):
+        """Every 250 ms. While the camera moves only cheap visibility changes happen (LOD levels,
+        overview/chunk swaps of loaded tiles); chunk payloads are loaded, one tile per tick, only
+        while the camera rests, because each load stalls Storm for ~0.5 s."""
         if api.stage is None:
             return  # no stage (closing / reloading)
         sw = self._ensure(api)
         cam = self._camera(api)
         if cam is None:
             return
-        pos, fov, height = cam
-        state = (pos, round(fov, 2), height, self.max_px, self.budget)
-        if not force and self.last is not None and self.last[1:] == state[1:] and sum((a - b) ** 2 for a, b in zip(pos, self.last[0])) < 1.0:
-            return  # camera moved less than a block, same zoom / window / mode
+        pos, fov, height, rot = cam
+        state = (pos, round(fov, 2), height, self.max_px, self.budget, rot)
+        moved = force or self.last is None or self.last[1:] != state[1:] or sum((a - b) ** 2 for a, b in zip(pos, self.last[0])) >= 1.0
+        if not moved and not sw.pending:
+            return  # nothing to do
+        self.last = state
         layer = api.stage.GetSessionLayer()
-        loaded, unloaded = sw.stream(pos, layer, fov, height, budget=self.budget)
-        if loaded:
-            # more tiles to load: re-evaluate on the next tick even if the camera stays put
-            self.last = None
-        else:
-            self.last = state
+        # moving: no loads (keeps navigation at static-frame speed); resting: one tile per tick
+        loaded, unloaded, swapped = sw.stream(pos, layer, fov, height, budget=self.budget, chunks_per_step=0 if (moved and not force) else 64)
         screen = (fov, height, self.max_px) if self.max_px else None
         n = sw.update(pos, layer, screen)
-        if n or loaded or unloaded:
+        if n or loaded or unloaded or swapped:
             msg = "Duerer LOD: %d chunks switched, levels %s" % (n, sw.histogram())
             if sw.streaming:
-                msg += ", tiles loaded %d/%d (budget %d)" % (sw.loaded_tiles(), len(sw.tiles), self.budget)
+                msg += ", tiles shown %d, loaded %d of %d (budget %d)%s" % (
+                    sw.shown_tiles(), sw.loaded_tiles(), len(sw.tiles), self.budget, ", loading…" if sw.pending else "")
             _status(api, msg)
 
     def toggle(self, api):

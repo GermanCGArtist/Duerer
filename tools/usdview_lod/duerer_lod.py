@@ -67,7 +67,11 @@ class _Root(object):
 
 
 class _Tile(object):
-    __slots__ = ("key", "chunks", "lo", "hi", "overview", "loaded")
+    """An 8x8-chunk tile. `loaded_chunks`: chunk paths whose payload is loaded. `shown`: chunks visible
+    and overview hidden (only when all chunks are loaded). `written`: the state last written to the
+    session layer (None = nothing written yet)."""
+
+    __slots__ = ("key", "chunks", "lo", "hi", "overview", "loaded_chunks", "shown", "written")
 
     def __init__(self, key):
         self.key = key
@@ -75,7 +79,13 @@ class _Tile(object):
         self.lo = [float("inf")] * 3
         self.hi = [float("-inf")] * 3
         self.overview = None
-        self.loaded = False
+        self.loaded_chunks = set()
+        self.shown = False
+        self.written = None
+
+    @property
+    def loaded(self):
+        return len(self.loaded_chunks) == len(self.chunks)
 
 
 def _box(chunk):
@@ -96,6 +106,7 @@ class LodSwitcher(object):
         self._roots = {}
         self.tiles = {}
         self.streaming = False
+        self.pending = False
         self.cache = UsdGeom.XformCache(Usd.TimeCode.Default())
         # Chunk prims: /World/Regions/r_X_Z/c_X_Z (streaming exports, v0.1.12) or /World/Chunks/c_X_Z.
         # The default predicate hides unloaded prims, so filter explicitly.
@@ -130,7 +141,8 @@ class LodSwitcher(object):
                 if c.IsLoaded():
                     self._add_chunk(c)
         for t in self.tiles.values():
-            t.loaded = all(stage.GetPrimAtPath(p).IsLoaded() for p in t.chunks)
+            t.loaded_chunks = set(p for p in t.chunks if stage.GetPrimAtPath(p).IsLoaded())
+            t.shown = t.loaded
         # overview tiles: /World/Overview/r_X_Z/t_X_Z with customData tileX/tileZ
         overview = stage.GetPrimAtPath("/World/Overview")
         for r in (overview.GetChildren() if overview else []):
@@ -197,53 +209,124 @@ class LodSwitcher(object):
         elif attr is not None:
             spec.RemoveProperty(attr)
 
-    def stream(self, viewpoint, layer, vfov_deg, height_px, load_px=6.0, budget=24, per_step=2):
-        """Load the chunks of the nearest tiles whose overview cells would appear larger than
-        `load_px` pixels (at most `budget` tiles, `per_step` new tiles per call), unload the others,
-        and show the overview tile where chunks are not loaded. Returns (#loaded, #unloaded) tiles."""
+    @staticmethod
+    def _vis(layer, path, value):
+        """Author visibility `value` on `path` in `layer`, or remove the opinion (value None)."""
+        spec = layer.GetPrimAtPath(path) if value is None else Sdf.CreatePrimInLayer(layer, path)
+        if spec is None:
+            return
+        attr = spec.attributes.get("visibility")
+        if value is None:
+            if attr is not None:
+                spec.RemoveProperty(attr)
+            return
+        if attr is None:
+            attr = Sdf.AttributeSpec(spec, "visibility", Sdf.ValueTypeNames.Token)
+        attr.default = value
+
+    def _write_tile(self, layer, t):
+        """Chunks visible + overview tile hidden when shown; else chunks hidden + overview visible."""
+        if t.written == t.shown:
+            return
+        for p in t.loaded_chunks:
+            self._vis(layer, p, None if t.shown else "invisible")
+        if t.overview is not None:
+            self._vis(layer, t.overview, "invisible" if t.shown else None)
+        t.written = t.shown
+
+    def stream(self, viewpoint, layer, vfov_deg, height_px, load_px=6.0, budget=24, chunks_per_step=64, max_loaded=None):
+        """Stream chunk payloads around the camera with as little Hydra work as possible.
+
+        Loading or unloading payloads is expensive in Hydra (measured: ~0.7 s to load and ~2.7 s to
+        unload one 64-chunk tile), visibility changes are cheap. So:
+          * the nearest `budget` tiles whose overview cells would appear larger than `load_px` are
+            *wanted*; wanted tiles that are fully loaded are shown, all others show the overview;
+          * at most `chunks_per_step` chunk payloads are loaded per call (nearest wanted tile first),
+            invisible until their tile is complete, then the tile swaps from overview to chunks.
+            Every load/unload costs a roughly fixed ~0.4-0.7 s in Storm (draw batches are rebuilt), so
+            callers pass 0 while the camera moves and load a whole tile per call when it rests;
+          * tiles are only unloaded when more than `max_loaded` (default 3x budget) are loaded, the
+            farthest one per call.
+        Returns (#chunks loaded, #tiles unloaded, #tiles whose visibility changed); `self.pending` says
+        whether loads/unloads are still outstanding."""
         if not self.streaming:
-            return 0, 0
+            self.pending = False
+            return 0, 0, 0
+        if max_loaded is None:
+            max_loaded = 3 * budget
         v = Gf.Vec3d(*viewpoint)
+        dist = {}
         cand = []
         for t in self.tiles.values():
             d = _box_distance(t.lo, t.hi, v)
+            dist[t.key] = d
             px = OVERVIEW_CELL * _px_per_block(d, vfov_deg, height_px)
-            if px > load_px * ((1.0 - HYSTERESIS) if t.loaded else 1.0):
+            if px > load_px * ((1.0 - HYSTERESIS) if t.shown else 1.0):
                 cand.append((d, t.key))
         cand.sort()
-        want = set(k for _, k in cand[:budget])
-        to_load = [self.tiles[k] for _, k in cand[:budget] if not self.tiles[k].loaded][:per_step]
-        to_unload = [t for t in self.tiles.values() if t.loaded and t.key not in want]
-        if not to_load and not to_unload:
-            return 0, 0
-        self.stage.LoadAndUnload(
-            [p for t in to_load for p in t.chunks], [p for t in to_unload for p in t.chunks])
-        for t in to_unload:
-            t.loaded = False
-            for p in t.chunks:
-                self._roots.pop(p.AppendChild("Lod"), None)
-        for t in to_load:
-            t.loaded = True
-            for p in t.chunks:
+        want = [self.tiles[k] for _, k in cand[:budget]]
+        wanted = set(t.key for t in want)
+
+        # 1) load a few chunks of the nearest incomplete wanted tiles (hidden until complete)
+        todo = []
+        for t in want:
+            if not t.loaded:
+                todo += [p for p in t.chunks if p not in t.loaded_chunks]
+                if len(todo) >= chunks_per_step:
+                    break
+        todo = todo[:chunks_per_step]
+        if todo:
+            with Sdf.ChangeBlock():
+                for p in todo:
+                    self._vis(layer, p, "invisible")
+            self.stage.LoadAndUnload(todo, [])
+            by_path = {}
+            for t in want:
+                for p in t.chunks:
+                    by_path[p] = t
+            for p in todo:
+                t = by_path[p]
+                t.loaded_chunks.add(p)
                 c = self.stage.GetPrimAtPath(p)
                 if c and c.IsLoaded():
                     self._add_chunk(c)
+
+        # 2) unload the farthest unwanted tile if over the high-water mark
+        unloaded = 0
+        loaded = [t for t in self.tiles.values() if t.loaded_chunks]
+        if len(loaded) > max_loaded and chunks_per_step > 0:
+            far = max((t for t in loaded if t.key not in wanted), key=lambda t: dist[t.key], default=None)
+            if far is not None:
+                paths = list(far.loaded_chunks)
+                self.stage.LoadAndUnload([], paths)
+                with Sdf.ChangeBlock():
+                    for p in paths:
+                        self._roots.pop(p.AppendChild("Lod"), None)
+                        self._vis(layer, p, None)
+                    if far.overview is not None:
+                        self._vis(layer, far.overview, None)
+                far.loaded_chunks = set()
+                far.shown = False
+                far.written = None
+                unloaded = 1
+
+        # 3) cheap visibility swaps
+        changed = 0
         with Sdf.ChangeBlock():
-            for t in to_load + to_unload:
-                if t.overview is None:
-                    continue
-                spec = Sdf.CreatePrimInLayer(layer, t.overview)
-                attr = spec.attributes.get("visibility")
-                if t.loaded:
-                    if attr is None:
-                        attr = Sdf.AttributeSpec(spec, "visibility", Sdf.ValueTypeNames.Token)
-                    attr.default = "invisible"
-                elif attr is not None:
-                    spec.RemoveProperty(attr)
-        return len(to_load), len(to_unload)
+            for t in self.tiles.values():
+                t.shown = t.key in wanted and t.loaded
+                if t.written != t.shown and (t.loaded_chunks or t.written is not None):
+                    self._write_tile(layer, t)
+                    changed += 1
+        n_loaded = sum(1 for t in self.tiles.values() if t.loaded_chunks)
+        self.pending = any(not t.loaded for t in want) or n_loaded > max_loaded
+        return len(todo), unloaded, changed
 
     def loaded_tiles(self):
         return sum(1 for t in self.tiles.values() if t.loaded)
+
+    def shown_tiles(self):
+        return sum(1 for t in self.tiles.values() if t.shown)
 
     # ---- selection ----------------------------------------------------------------------
 
@@ -312,9 +395,11 @@ class LodSwitcher(object):
                 r.index = None
                 r.dist = None
             for t in self.tiles.values():
-                spec = layer.GetPrimAtPath(t.overview) if t.overview else None
-                if spec and "visibility" in spec.attributes:
-                    spec.RemoveProperty(spec.attributes["visibility"])
+                for p in t.loaded_chunks:
+                    self._vis(layer, p, None)
+                if t.overview is not None:
+                    self._vis(layer, t.overview, None)
+                t.written = None
         self.show_overview(layer, False)
 
     def histogram(self):

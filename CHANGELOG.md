@@ -1,5 +1,13 @@
 # Dürer changelog
 
+## v0.1.13 (2026-11-05)
+
+* Shared materials in LOD exports: meshes inherit `/World/Materials/_bind_<mat>` (binding class) instead
+  of per-chunk material copies: 82 instead of 324 prims per chunk, 2 065 instead of ~46 k Hydra materials.
+* Streaming without stalls: chunks load only while the camera rests (one tile per tick), far tiles are
+  hidden instead of unloaded (unload above 3× budget). Flight over 960 blocks: frames 0.05–0.08 s
+  (v0.1.12: 2–9 s, up to 67 s after a tile change).
+
 ## v0.1.12 (2026-11-05)
 
 * LOD exports stream: every chunk is a payload under `/World/Regions/r_X_Z/c_X_Z`; an always-loaded

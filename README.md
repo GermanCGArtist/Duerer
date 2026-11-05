@@ -1,4 +1,4 @@
-# Dürer v0.1.12
+# Dürer v0.1.13
 
 Fast, multithreaded CLI that exports Minecraft Java worlds (1.18+, tested with 26.1.2 /
 DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) for Blender (Cycles).
@@ -8,7 +8,7 @@ DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) f
 Requires Rust ≥ 1.96 (openusd's MSRV; tested with cargo 1.99.1).
 
 ```bash
-cd Versions/v0.1.12
+cd Versions/v0.1.13
 cargo build --release
 cp target/release/duerer bin/
 cargo test --release          # 46 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
@@ -92,7 +92,10 @@ duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x
     **overview** holds the coarsest level merged per tile of 8×8 chunks (128×128 blocks). The launcher
     opens the stage with `--unloaded` in Storm and starts Live LOD: the plugin loads the chunks of the tiles
     nearest to the camera (menu *Chunk budget 8/24/64/160 tiles*, default 24 = 1536 chunks) and shows the
-    overview everywhere else. A 4096×4096 export opens in ~1.5 s instead of loading 4.8 M prims.
+    overview everywhere else. Since v0.1.13 chunks are only loaded **while the camera rests** (one tile
+    per 250 ms tick, ~0.7 s each); while you move, only cheap visibility swaps happen, so navigation stays
+    fluid. Far tiles are hidden, not unloaded (unloading stalls Storm for seconds); tiles are unloaded only
+    above 3× the budget. A 4096×4096 export opens in ~1.5 s instead of loading 4.8 M prims.
     `DUERER_STREAM=0 tools/usdview_lod.sh …` loads everything (old behaviour). Without the plugin
     (Blender, usdrecord, plain usdview) all chunks load and the overview stays hidden.
   * **Fixed camera:** `tools/lod_select.py <stage>/world.usda <name> --eye=x,y,z --target=x,y,z` writes a
@@ -126,8 +129,9 @@ stay valid through the references.
 **Layers with `--lod` (v0.1.12):** `world.usda` references each region at its own prim
 `/World/Regions/r_X_Z` (chunks become `/World/Regions/r_X_Z/c_X_Z`, each with a payload to its chunk
 layer) and each overview layer at `/World/Overview/r_X_Z` (authored invisible). USD drops relationship
-targets outside a payload/reference, so chunk and overview meshes bind to local `Looks/<mat>`
-Materials that *inherit* `/World/Materials/<mat>` (and with it the Cycles network). One prim per region
+targets outside a payload/reference, so chunk and overview meshes *inherit* the class
+`/World/Materials/_bind_<mat>` (in materials.usda), which holds `material:binding = </World/Materials/<mat>>`;
+all meshes share the same materials (v0.1.13; v0.1.12 used per-chunk material copies). One prim per region
 instead of all arcs on `/World` makes loading chunks ~50× faster.
 
 ## Tools
