@@ -1,5 +1,12 @@
 # Dürer changelog
 
+## v0.3.1 (2026-11-05)
+
+* Stable shadows: casters inside the view are the view's own tiles (same detail, cross-faded), casters outside
+  the view keep hysteresis and are streamed in (cascade redrawn when they arrive), cascades blend into each
+  other. Fixes shadows popping and missing on lower-detail tiles.
+* 4096×4096: 92 fps mean; whole world 58.9–103 fps per segment, no frame > 33.2 ms.
+
 ## v0.3.0 (2026-11-05)
 
 * Viewer rendering upgrade: deferred lighting, cascaded sun shadows (4 × 2048², re-rendered only when they

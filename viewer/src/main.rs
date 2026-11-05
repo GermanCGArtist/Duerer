@@ -220,8 +220,8 @@ fn inverse(m: &M4) -> M4 {
 
 /// Far distance of each shadow cascade (blocks from the camera).
 const CASCADE_FAR: [f32; 4] = [24.0, 80.0, 280.0, 1000.0];
-/// Shadow casters use a coarser level than the view (pixel threshold factor).
-const SHADOW_LOD: f32 = 4.0;
+/// Shadow casters outside the view use a coarser level than the view (pixel threshold factor).
+const SHADOW_LOD: f32 = 2.0;
 /// Shadow boxes reach this far beyond their sphere towards the sun (casters outside the view).
 const SHADOW_REACH: f64 = 420.0;
 
@@ -359,6 +359,10 @@ struct State {
     /// per cascade: matrix, far, radius, camera position it was rendered at
     shadow_m: [Option<(M4, f32, f32, [f32; 3], [f64; 3])>; render::CASCADES],
     shadow_sun: [f32; 3],
+    /// split state of shadow casters outside the view (hysteresis like the view's)
+    shadow_split: Vec<bool>,
+    /// per cascade: nodes it waited for when last rendered (redraw once they arrive)
+    shadow_missing: [Vec<u32>; render::CASCADES],
     fx_ao: bool,
     fx_bloom: bool,
     /// sun elevation / azimuth in degrees
@@ -413,6 +417,8 @@ impl State {
             prev_drawn: Vec::new(),
             shadow_m: [None; render::CASCADES],
             shadow_sun: [0.0; 3],
+            shadow_split: vec![false; n],
+            shadow_missing: Default::default(),
             fx_shadows: args.fx && args.fx_list.as_ref().is_none_or(|l| l.contains("shadows")),
             fx_ao: args.fx && args.fx_list.as_ref().is_none_or(|l| l.contains("ao")),
             fx_bloom: args.fx && args.fx_list.as_ref().is_none_or(|l| l.contains("bloom")),
@@ -540,27 +546,59 @@ impl State {
         nodes[id as usize].children.iter().any(|&c| self.drawn_frame[c as usize] == f || nodes[c as usize].children.iter().any(|&cc| self.drawn_frame[cc as usize] == f))
     }
 
-    /// Shadow casters of one cascade: resident nodes in its box, level chosen by camera distance
-    /// (coarser than the view), no load requests.
-    fn shadow_select(&self, planes: &[[f32; 4]], cam: [f32; 3], ppb_k: f32, thr: f32, min_cell: f32) -> Vec<u32> {
+    /// Shadow casters outside the view frustum (inside it the view's own draws cast, so shadows
+    /// change level together with what is seen). Own split state with the view's hysteresis, so
+    /// casters do not flip between levels; missing children are requested (low priority).
+    /// Returns (casters, missing nodes this cascade waits for).
+    fn shadow_outside(&mut self, planes: &[[f32; 4]], view_planes: &[[f32; 4]], cam: [f32; 3], ppb_k: f32, thr: f32, min_cell: f32, wanted: &mut Vec<(f32, u32)>) -> (Vec<u32>, Vec<u32>) {
         let mut out = Vec::new();
+        let mut missing = Vec::new();
         let mut stack: Vec<u32> = self.cache.roots.clone();
         while let Some(id) = stack.pop() {
-            let n = &self.cache.nodes[id as usize];
-            let (lo, hi) = (sub(n.lo, cam), sub(n.hi, cam));
+            let i = id as usize;
+            let (lo, hi) = {
+                let n = &self.cache.nodes[i];
+                (sub(n.lo, cam), sub(n.hi, cam))
+            };
             if !box_visible(planes, lo, hi) {
                 continue;
             }
-            let d = box_distance(lo, hi).max(0.01);
-            if n.level > 0 && cell_size(n.level - 1) >= min_cell && cell_size(n.level) * ppb_k / d > thr && n.children.iter().all(|&c| self.resident[c as usize].is_some() || self.cache.nodes[c as usize].blob.is_none()) {
-                stack.extend_from_slice(&n.children);
+            let level = self.cache.nodes[i].level;
+            let in_view = box_visible(view_planes, lo, hi);
+            if in_view {
+                // the view decided this node: drawn by the view (cast via its draws), or split
+                if self.split[i] && self.drawn_frame[i] != self.frame {
+                    stack.extend_from_slice(&self.cache.nodes[i].children);
+                }
                 continue;
             }
-            if n.qo > 0 && self.resident[id as usize].is_some() {
+            let d = box_distance(lo, hi).max(0.01);
+            let px = cell_size(level) * ppb_k / d;
+            let was = self.shadow_split[i];
+            let want = level > 0 && cell_size(level - 1) >= min_cell && if was { px > thr * 0.8 } else { px > thr * 1.2 };
+            self.shadow_split[i] = want;
+            self.last_used[i] = self.frame;
+            if want {
+                let n = &self.cache.nodes[i];
+                if n.children.iter().all(|&c| self.is_ready(c)) {
+                    stack.extend_from_slice(&n.children);
+                    continue;
+                }
+                for &c in &n.children {
+                    self.last_used[c as usize] = self.frame;
+                    if !self.is_ready(c) {
+                        missing.push(c);
+                        if !self.queued[c as usize] {
+                            wanted.push((px * 0.25, c));
+                        }
+                    }
+                }
+            }
+            if self.cache.nodes[i].qo > 0 && self.resident[i].is_some() {
                 out.push(id);
             }
         }
-        out
+        (out, missing)
     }
 
     /// Minecraft creative flight: horizontal WASD (normalised), Space/Shift vertical, sprint x2,
@@ -708,8 +746,6 @@ impl State {
                 sel.push((d, id));
             }
         }
-        // prefetch: the parents' siblings are not needed; request in priority order
-        self.loader.request(wanted);
 
         // ---- LOD cross-fade: new levels dither in while the replaced ones dither out ----
         let step = if self.args.fade > 0.0 { dt.min(0.1) / self.args.fade } else { 1.0 };
@@ -778,7 +814,7 @@ impl State {
         // turned): re-render the nearest cascade when it drifted 2 %, and at most one of the
         // far ones per frame (the most drifted, above 4 %). A cascade keeps the matrix it was
         // rendered with, so an older map stays consistent.
-        let mut shadow_draws: Vec<(usize, Vec<u32>)> = Vec::new();
+        let mut shadow_draws: Vec<(usize, Vec<(u32, f32)>)> = Vec::new();
         if self.fx_shadows {
             let sun_moved = self.shadow_sun != sun;
             self.shadow_sun = sun;
@@ -791,13 +827,26 @@ impl State {
                     _ => f64::INFINITY,
                 }
             };
+            // a cascade also needs redrawing when a caster it waited for has arrived, or (near
+            // cascades) while view nodes inside it cross-fade
+            let arrived = |i: usize| self.shadow_missing[i].iter().any(|&c| self.is_ready(c));
+            let fading_in = |c: &Cascade| draws.iter().any(|&(_, id, f)| f > -1.0 && f < 1.0 && {
+                let n = &self.cache.nodes[id as usize];
+                box_visible(&c.planes, sub(n.lo, cam), sub(n.hi, cam))
+            });
             let mut due: Vec<usize> = Vec::new();
-            if drift(0, &casc[0]) > 0.02 {
-                due.push(0);
+            for i in 0..2 {
+                if drift(i, &casc[i]) > if i == 0 { 0.02 } else { 0.04 } || arrived(i) || fading_in(&casc[i]) {
+                    due.push(i);
+                }
             }
-            let far = (1..casc.len()).map(|i| (drift(i, &casc[i]), i)).filter(|d| d.0 > 0.04).max_by(|a, b| a.0.total_cmp(&b.0));
-            if let Some((_, i)) = far {
-                due.push(i);
+            let far = (2..casc.len()).map(|i| (if arrived(i) { 1.0 } else { 0.0 } + drift(i, &casc[i]), i)).filter(|d| d.0 > 0.04).max_by(|a, b| a.0.total_cmp(&b.0));
+            // far cascades: one every 2nd frame at most (they are large; a slightly older map
+            // stays correct, uncovered edges fall back to the next cascade)
+            if let Some((d, i)) = far {
+                if self.frame % 2 == 0 || d >= 1.0 {
+                    due.push(i);
+                }
             }
             // first frames / sun change: everything
             for i in 0..casc.len() {
@@ -810,14 +859,52 @@ impl State {
             for i in due {
                 let c = &casc[i];
                 let texel = 2.0 * c.r / render::SHADOW_SIZE as f32;
-                shadow_draws.push((i, self.shadow_select(&c.planes, cam, ppb_k, thr * SHADOW_LOD, texel * 2.0)));
+                // near cascades take the view's fades as they are (dithered casters + PCF blend the
+                // shadow); far ones switch at mid-fade (they are not redrawn every frame)
+                // far cascades: view nodes finer than 2 shadow texels are replaced by their resident
+                // ancestor at that size (same coverage, fewer triangles)
+                let mut seen = std::collections::HashSet::new();
+                let mut list: Vec<(u32, f32)> = Vec::new();
+                for &(_, id, f) in &draws {
+                    let f = if i < 2 {
+                        f
+                    } else if f >= 0.5 || f < -0.5 {
+                        1.0
+                    } else {
+                        continue;
+                    };
+                    let mut id = id;
+                    let mut f = f;
+                    if i >= 2 {
+                        while cell_size(self.cache.nodes[id as usize].level) < texel * 2.0 {
+                            let p = self.cache.nodes[id as usize].parent;
+                            if p == u32::MAX || self.resident[p as usize].is_none() {
+                                break;
+                            }
+                            id = p;
+                            f = 1.0;
+                        }
+                    }
+                    let n = &self.cache.nodes[id as usize];
+                    if n.qo > 0 && seen.insert(id) && box_visible(&c.planes, sub(n.lo, cam), sub(n.hi, cam)) {
+                        list.push((id, f));
+                    }
+                }
+                let (outside, missing) = self.shadow_outside(&c.planes, &planes, cam, ppb_k, thr * SHADOW_LOD, texel * 2.0, &mut wanted);
+                list.extend(outside.into_iter().map(|id| (id, 1.0)));
+                shadow_draws.push((i, list));
+                self.shadow_missing[i] = missing;
                 self.shadow_m[i] = Some((c.m, c.far, c.r, cam, c.center));
             }
             if std::env::var("DV_DEBUG").is_ok() && self.frame % 120 == 0 {
-                let q: Vec<String> = shadow_draws.iter().map(|(ci, l)| format!("c{} {} draws {:.1} M quads", ci, l.len(), l.iter().map(|&i| self.cache.nodes[i as usize].qo as f64).sum::<f64>() / 1e6)).collect();
+                let q: Vec<String> = shadow_draws.iter().map(|(ci, l)| format!("c{} {} draws {:.1} M quads", ci, l.len(), l.iter().map(|&(i, _)| self.cache.nodes[i as usize].qo as f64).sum::<f64>() / 1e6)).collect();
                 eprintln!("shadow cascades: {}", q.join(" | "));
             }
         }
+
+        // prefetch: the parents' siblings are not needed; request in priority order (view first,
+        // then shadow casters outside the view)
+        self.loader.request(wanted);
 
         // ---- render ----
         draws.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -884,10 +971,10 @@ impl State {
             rp.set_pipeline(&g.shadow);
             rp.set_bind_group(0, &g.bind, &[]);
             rp.set_index_buffer(g.index.slice(..), wgpu::IndexFormat::Uint32);
-            for &id in list {
+            for &(id, fade) in list {
                 let n = &self.cache.nodes[id as usize];
                 let Some(r) = &self.resident[id as usize] else { continue };
-                rp.set_push_constants(wgpu::ShaderStages::VERTEX_FRAGMENT, 0, bytemuck::bytes_of(&push(n, 1.0, ci as f32)));
+                rp.set_push_constants(wgpu::ShaderStages::VERTEX_FRAGMENT, 0, bytemuck::bytes_of(&push(n, fade, ci as f32)));
                 rp.set_vertex_buffer(0, r.buf.slice(..));
                 rp.draw_indexed(0..n.qo * 6, 0, 0..1);
                 self.stats.shadow_draws += 1;

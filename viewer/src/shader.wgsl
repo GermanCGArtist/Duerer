@@ -141,6 +141,10 @@ fn fs_opaque(i: VOut) -> GOut {
 
 @fragment
 fn fs_shadow(i: VOut) {
+    // casters cross-fade like the view (complementary dither in shadow-map texels; PCF blends it)
+    if (!fade_keep(i.pos.xy)) {
+        discard;
+    }
     let t = fetch(i.uv, i.mat);
     let kind = u32(mats[i.mat].a.x);
     if ((kind == 1u || kind == 5u) && t.albedo.a < 0.5) {

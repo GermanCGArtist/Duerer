@@ -812,3 +812,35 @@ quantises to 16.7 ms (60 fps); on a 60 Hz display all segments run at 60.
 Open points: block light from torches/lamps (only emissive surfaces + bloom now; light spreading needs light
 data in the cache), per-vertex Minecraft-style AO (needs a cache change; SSAO instead), screen-space
 reflections on water (sky only), hybrid ray tracing (Metal RT outside wgpu) as the next step.
+
+## v0.3.1 additions (2026-11-05): stable shadows
+
+Asked: is RT implemented (no: v0.3.x is rasterised only, hybrid RT via Metal is still the planned next step), and
+shadows pop in and out, some do not appear at all on lower-resolution tiles.
+
+Causes found in v0.3.0:
+* casters were selected separately from the view, at a quarter of its detail (`SHADOW_LOD` 4) and at least 2
+  shadow texels per cell → small objects (poles, thin walls, tree trunks) had no shadow where the view still
+  showed them, and casters switched level at other moments than the view;
+* only resident nodes cast, nothing was loaded for shadows → casters behind the camera appeared late;
+* a hard switch between cascades (resolution line).
+
+Fixes:
+* inside the view, the casters are the view's own draws (same level, same cross-fade: the fade dither is applied
+  in shadow-map texels, PCF turns it into a soft blend; the two near cascades redraw while view tiles fade);
+  far cascades (c2, c3) take a view tile's resident ancestor only where the tile is finer than 2 shadow texels
+  and switch at mid-fade;
+* outside the view: own split state with the view's ±20 % hysteresis, threshold 2× the view's; missing
+  children are requested at a quarter of the view priority, and the cascade is redrawn once they arrive;
+* cascade blending over the last 20 % of each range.
+
+Cost: far cascades at view detail are larger (c2 up to 6.7 M quads on the whole world), so at most one far
+cascade is redrawn every 2nd frame. Bench (`/Volumes/T7_01/duerrer/v0.3.1_20261105-1756_stable-shadows`):
+
+| cache | low | high | turn | horizon | all: fps / p99 / max | > 33 ms |
+|---|---|---|---|---|---|---|
+| 4096 | 82.5 | 95.1 | 74.9 | 117.4 | 92.4 / 17.5 / 34.4 ms | 1 |
+| whole world | 60.0 | 59.7 | 58.9 | 103.1 | 69.2 / 21.9 / 33.2 ms | 0 |
+
+Not tested interactively; residual: when a tile switches level outside the view it changes its shadow at the
+next cascade redraw without a fade (behind the camera only).

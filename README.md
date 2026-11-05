@@ -1,4 +1,4 @@
-# Dürer v0.3.0
+# Dürer v0.3.1
 
 Fast, multithreaded CLI that exports Minecraft Java worlds (1.18+, tested with 26.1.2 /
 DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) for Blender (Cycles).
@@ -10,7 +10,7 @@ Since v0.2.0 it also writes a GPU-ready cache for **`viewer`**, a real-time rast
 Requires Rust ≥ 1.96 (openusd's MSRV; tested with cargo 1.99.1).
 
 ```bash
-cd Versions/v0.3.0
+cd Versions/v0.3.1
 cargo build --release         # workspace: duerer (exporter) + viewer
 cp target/release/duerer target/release/viewer bin/
 cargo test --release -p duerer   # 52 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
@@ -146,7 +146,7 @@ instead of all arcs on `/World` makes loading chunks ~50× faster.
 ## Viewer
 
 ```bash
-cd Versions/v0.3.0
+cd Versions/v0.3.1
 duerer export <world> --out <out> --cache-only [--region=…]      # or --viewer-cache next to the USD export
 cargo run --release -p viewer -- <out>                            # <out> or <out>/viewer_cache
 ```
@@ -189,8 +189,12 @@ Reverse-Z infinite projection, camera-relative positions, back-face culling for 
 
 Frame (since v0.3.0, `viewer/src/render.rs`, shaders `common.wgsl` / `shader.wgsl` / `post.wgsl` / `shadow.wgsl`):
 1. **Sun shadows:** 4 cascades (24 / 80 / 280 / 1000 blocks, 2048² each), texel-snapped so they do not shimmer,
-   3×3 PCF, normal-offset bias. The world is static, so a cascade is only re-rendered when its box has drifted
-   (2 % for the nearest, at most one far cascade per frame); casters use a coarser level than the view.
+   3×3 PCF, normal-offset bias, blended over the last 20 % of each cascade (no visible resolution line).
+   The world is static, so a cascade is only re-rendered when its box has drifted (nearest two every frame
+   they drift, one far cascade every 2nd frame) or when a caster it waited for has loaded. Casters inside the
+   view are exactly the view's tiles, cross-fade included (dithered in the shadow map, blended by PCF), so a
+   shadow changes detail together with its object and never drops below what is visible; casters outside the
+   view use their own hysteresis and are streamed in like visible tiles (lower priority).
 2. **G-buffer** (deferred): albedo, normal, emission + depth. The pass only fetches and alpha-tests.
 3. **SSAO** at half resolution (8 samples, normals from depth snapped to the block axes) + depth-aware blur.
 4. **Composite:** sun × shadow + sky/ground ambient × AO + emission, physically-inspired sky with sun disk,
