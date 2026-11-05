@@ -1,8 +1,11 @@
 """usdview plugin: "Dürer LOD" menu with live, camera-driven LOD switching.
 
-Launch with tools/usdview_lod.sh (sets PXR_PLUGINPATH_NAME and PYTHONPATH), then use
-Dürer LOD > Live LOD (follow camera).
+Launch with tools/usdview_lod.sh (sets PXR_PLUGINPATH_NAME and PYTHONPATH, opens the stage
+unloaded and starts Live LOD). For LOD exports since v0.1.12 Live LOD also streams chunks: the
+tiles nearest to the camera are loaded (budget in the menu), the rest shows the merged overview.
 """
+
+import os
 
 from pxr import Tf
 from pxr.Usdviewq.plugin import PluginContainer
@@ -24,6 +27,7 @@ class _Live(object):
         self.timer = None
         self.last = None
         self.max_px = 3.0  # screen-space LOD error; None = authored distance heuristics
+        self.budget = 24  # loaded tiles (8x8 chunks each) for streaming exports
 
     def _ensure(self, api):
         import duerer_lod
@@ -38,7 +42,10 @@ class _Live(object):
         """(position, vertical fov in degrees, viewport height in px) or None."""
         from pxr import Gf
 
-        cam = api.currentGfCamera
+        try:
+            cam = api.currentGfCamera
+        except Exception:
+            cam = None  # viewport not ready yet (usdview raises instead of returning None)
         if cam is None:
             return None
         p = cam.frustum.GetPosition()
@@ -46,19 +53,30 @@ class _Live(object):
         return (p[0], p[1], p[2]), fov, max(1, api.viewportSize[1])
 
     def tick(self, api, force=False):
+        if api.stage is None:
+            return  # no stage (closing / reloading)
         sw = self._ensure(api)
         cam = self._camera(api)
         if cam is None:
             return
         pos, fov, height = cam
-        state = (pos, round(fov, 2), height, self.max_px)
+        state = (pos, round(fov, 2), height, self.max_px, self.budget)
         if not force and self.last is not None and self.last[1:] == state[1:] and sum((a - b) ** 2 for a, b in zip(pos, self.last[0])) < 1.0:
             return  # camera moved less than a block, same zoom / window / mode
-        self.last = state
+        layer = api.stage.GetSessionLayer()
+        loaded, unloaded = sw.stream(pos, layer, fov, height, budget=self.budget)
+        if loaded:
+            # more tiles to load: re-evaluate on the next tick even if the camera stays put
+            self.last = None
+        else:
+            self.last = state
         screen = (fov, height, self.max_px) if self.max_px else None
-        n = sw.update(pos, api.stage.GetSessionLayer(), screen)
-        if n:
-            _status(api, "Duerer LOD: %d chunks switched, levels %s" % (n, sw.histogram()))
+        n = sw.update(pos, layer, screen)
+        if n or loaded or unloaded:
+            msg = "Duerer LOD: %d chunks switched, levels %s" % (n, sw.histogram())
+            if sw.streaming:
+                msg += ", tiles loaded %d/%d (budget %d)" % (sw.loaded_tiles(), len(sw.tiles), self.budget)
+            _status(api, msg)
 
     def toggle(self, api):
         from pxr.Usdviewq.qt import QtCore
@@ -68,11 +86,16 @@ class _Live(object):
             self.timer = None
             _status(api, "Duerer LOD: live switching OFF")
             return
+        if api.stage is None:
+            return
+        self._ensure(api).show_overview(api.stage.GetSessionLayer(), True)
         self.timer = QtCore.QTimer(api.qMainWindow)
         self.timer.timeout.connect(lambda: self.tick(api))
         self.timer.start(250)
         self.tick(api, force=True)
-        _status(api, "Duerer LOD: live switching ON (%d LOD roots)" % len(self.switcher.roots))
+        sw = self.switcher
+        extra = (", streaming %d tiles" % len(sw.tiles)) if sw.streaming else ""
+        _status(api, "Duerer LOD: live switching ON (%d LOD roots%s)" % (len(sw.roots), extra))
 
     def once(self, api):
         self.tick(api, force=True)
@@ -82,6 +105,14 @@ class _Live(object):
             self.max_px = px
             mode = ("screen space, %g px" % px) if px else "authored distances"
             _status(api, "Duerer LOD: %s" % mode)
+            self.tick(api, force=True)
+
+        return run
+
+    def set_budget(self, n):
+        def run(api):
+            self.budget = n
+            _status(api, "Duerer LOD: chunk budget %d tiles (%d chunks)" % (n, n * 64))
             self.tick(api, force=True)
 
         return run
@@ -127,6 +158,7 @@ def _apply_preset(name):
 
 class DuererLodContainer(PluginContainer):
     def registerPlugins(self, plugRegistry, usdviewApi):
+        self._api = usdviewApi
         self._live = plugRegistry.registerCommandPlugin(
             "DuererLodContainer.live", "Live LOD (follow camera)", _LIVE.toggle, "Toggle camera-driven LOD switching")
         self._once = plugRegistry.registerCommandPlugin(
@@ -136,6 +168,10 @@ class DuererLodContainer(PluginContainer):
         self._errors = [
             plugRegistry.registerCommandPlugin("DuererLodContainer.err_%s" % (str(px) if px else "dist"), ("LOD error: %g px" % px) if px else "LOD by authored distances", _LIVE.set_error(px), "LOD selection mode")
             for px in (1.0, 3.0, 8.0, None)
+        ]
+        self._budgets = [
+            plugRegistry.registerCommandPlugin("DuererLodContainer.budget_%d" % n, "Chunk budget: %d tiles (%d chunks)" % (n, n * 64), _LIVE.set_budget(n), "Tiles of 8x8 chunks kept loaded around the camera")
+            for n in (8, 24, 64, 160)
         ]
         self._presets = [
             plugRegistry.registerCommandPlugin("DuererLodContainer.cycles_" + n, "Cycles: %s (%d samples)" % (n, p["cycles:samples"]), _apply_preset(n), "Set Cycles render settings")
@@ -152,8 +188,17 @@ class DuererLodContainer(PluginContainer):
         for e in self._errors:
             menu.addItem(e)
         menu.addSeparator()
+        for b in self._budgets:
+            menu.addItem(b)
+        menu.addSeparator()
         for p in self._presets:
             menu.addItem(p)
+        if os.environ.get("DUERER_LIVE_LOD") == "1":
+            # started by tools/usdview_lod.sh: switch Live LOD on once the window is up
+            from pxr.Usdviewq.qt import QtCore
+
+            api = self._api
+            QtCore.QTimer.singleShot(1000, lambda: _LIVE.timer is None and _LIVE.toggle(api))
         import sys
         sys.stderr.write("Duerer LOD plugin: menu 'Dürer LOD' ready\n")
 

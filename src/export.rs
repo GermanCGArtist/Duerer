@@ -147,6 +147,9 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
     std::fs::create_dir_all(o.out.join("chunks"))?;
     std::fs::create_dir_all(o.out.join("regions"))?;
     std::fs::create_dir_all(o.out.join("textures"))?;
+    if o.lod {
+        std::fs::create_dir_all(o.out.join("overview"))?;
+    }
 
     let reg = Registry::new();
     let mut mats = Materials::new(o.out.clone(), o.texture_scale);
@@ -163,6 +166,9 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
     let (mut sign_glyphs, mut missing_glyphs, mut extra_count) = (0usize, 0usize, 0usize);
     let mut tm = Timers::default();
     let mut region_layers = Vec::new();
+    let mut overview_layers = Vec::new();
+    let (mut region_keys, mut overview_keys) = (Vec::new(), Vec::new());
+    let mut overview_quads = 0usize;
     let mut lod_quads = [0usize; 3];
     let mut lod_selection: Vec<(i32, i32, usize)> = Vec::new();
     let lod_center = o.lod_center.unwrap_or_else(|| o.region.map(|c| ((c.x1 + c.x2) / 2, (c.z1 + c.z2) / 2)).unwrap_or((0, 0)));
@@ -338,7 +344,8 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         let lm: Vec<Option<crate::lod::LodMats>> = if o.lod { baked.iter().map(crate::lod::lod_mats).collect() } else { Vec::new() };
         let lod_keys: Vec<String> = if lm.is_empty() { Vec::new() } else { reg.snapshot().iter().take(baked.len()).map(|s| s.key()).collect() };
         let lod_ctx = (!lm.is_empty()).then(|| crate::lod::LodCtx::new(&tile, &baked, &baker.mats, &lm, &lod_keys));
-        let results: Vec<Result<Option<(i32, i32, usize, u64, f32, f32, [usize; 3], usize)>>> = to_mesh
+        type Done = (i32, i32, usize, u64, f32, f32, [usize; 3], usize, Option<BTreeMap<u32, crate::mesh::MeshBuf>>);
+        let results: Vec<Result<Option<Done>>> = to_mesh
             .par_iter()
             .zip(placed.par_iter())
             .map(|(c, extras)| {
@@ -374,14 +381,32 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                     variants.push((crate::lod::NAMES[i + 1], sort(l)));
                 }
                 let bytes = usd::write_chunk_layer(&path, c.cx, c.cz, &variants, o.lod_distances, fmt)?;
-                Ok(Some((c.cx, c.cz, quads, bytes, lo, hi, lq, sel)))
+                drop(variants);
+                // the coarsest level goes into the overview tile as well
+                let mut lods = lods;
+                let coarsest = lods.pop();
+                Ok(Some((c.cx, c.cz, quads, bytes, lo, hi, lq, sel, coarsest)))
             })
             .collect();
         let mut refs = Vec::new();
+        let mut pchunks: Vec<usd::PayloadChunk> = Vec::new();
+        // overview tile (tz, tx) -> merged coarsest meshes per material, height range
+        let mut tiles: BTreeMap<(i32, i32), (BTreeMap<u32, crate::mesh::MeshBuf>, i32, i32)> = BTreeMap::new();
         for r in results {
             match r? {
                 None => n_empty += 1,
-                Some((cx, cz, q, b, lo, hi, lq, sel)) => {
+                Some((cx, cz, q, b, lo, hi, lq, sel, coarsest)) => {
+                    pchunks.push((cx, cz, lo.floor() as i32, hi.ceil() as i32));
+                    if let Some(ms) = coarsest {
+                        let (tx, tz) = (cx.div_euclid(usd::TILE), cz.div_euclid(usd::TILE));
+                        let e = tiles.entry((tz, tx)).or_insert_with(|| (BTreeMap::new(), i32::MAX, i32::MIN));
+                        e.1 = e.1.min(lo.floor() as i32);
+                        e.2 = e.2.max(hi.ceil() as i32);
+                        let off = [((cx - tx * usd::TILE) * 16) as f32, 0.0, ((cz - tz * usd::TILE) * 16) as f32];
+                        for (mid, m) in &ms {
+                            e.0.entry(*mid).or_default().append(m, off);
+                        }
+                    }
                     n_exported += 1;
                     for i in 0..3 {
                         lod_quads[i] += lq[i];
@@ -400,10 +425,24 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         refs.sort();
         tm.mesh_write += t.elapsed().as_secs_f64();
         if !refs.is_empty() {
-            let refs: Vec<String> = refs.iter().map(|(cz, cx)| format!("../chunks/c.{cx}.{cz}.{}", o.format.ext())).collect();
             let name = format!("r.{rx}.{rz}.usda");
-            total_bytes += usd::write_ref_layer(&o.out.join("regions").join(&name), &refs, "")?;
+            if o.lod {
+                pchunks.sort_by_key(|c| (c.1, c.0));
+                total_bytes += usd::write_payload_region(&o.out.join("regions").join(&name), &pchunks, o.format.ext())?;
+                let ov: Vec<usd::OverviewTile> = tiles.iter().filter(|(_, t)| !t.0.is_empty()).map(|((tz, tx), t)| (*tx, *tz, t.1, t.2, sorted_meshes(&t.0, &baker.mats.list))).collect();
+                overview_quads += ov.iter().flat_map(|t| t.4.iter()).map(|(_, m)| m.quads).sum::<usize>();
+                if !ov.is_empty() {
+                    let oname = format!("r.{rx}.{rz}.usdc");
+                    total_bytes += usd::write_overview_layer(&o.out.join("overview").join(&oname), &ov)?;
+                    overview_layers.push(format!("./overview/{oname}"));
+                    overview_keys.push((*rx, *rz));
+                }
+            } else {
+                let refs: Vec<String> = refs.iter().map(|(cz, cx)| format!("../chunks/c.{cx}.{cz}.{}", o.format.ext())).collect();
+                total_bytes += usd::write_ref_layer(&o.out.join("regions").join(&name), &refs, "")?;
+            }
             region_layers.push(format!("./regions/{name}"));
+            region_keys.push((*rx, *rz));
         }
         println!(
             "region {rx},{rz}: tile {}x{} chunks, {} loaded, {} layers written, {:.2}s total so far, peak RSS {} MB",
@@ -446,17 +485,26 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
     if o.lod {
         // Overs in a sublayer of the root are stronger than the referenced chunk layers' default.
         lod_selection.sort();
-        let mut s = String::from("#usda 1.0\n(\n    doc = \"Duerer static LOD selection (by distance to the export LOD centre): chunks not listed show full detail. The UsdLod distance heuristics in the chunk layers allow live, camera-based selection.\"\n)\n\nover \"World\"\n{\n    over \"Chunks\"\n    {\n");
+        // chunk prims live under their region prim (see usd::write_streaming_world)
+        let mut s = String::from("#usda 1.0\n(\n    doc = \"Duerer static LOD selection (by distance to the export LOD centre): chunks not listed show full detail. The UsdLod distance heuristics in the chunk layers allow live, camera-based selection.\"\n)\n\nover \"World\"\n{\n    over \"Regions\"\n    {\n");
+        let mut by_reg: BTreeMap<(i32, i32), Vec<(i32, i32, usize)>> = BTreeMap::new();
+        for &(cx, cz, sel) in &lod_selection {
+            by_reg.entry((cx.div_euclid(32), cz.div_euclid(32))).or_default().push((cx, cz, sel));
+        }
         // Static choice for renderers without UsdLod support (Blender, today's usdview): default
         // index + item visibility. UsdLod-aware renderers evaluate the distance heuristic instead.
-        for (cx, cz, sel) in &lod_selection {
-            s.push_str(&format!(
-                "        over \"c_{}_{}\"\n        {{\n            over \"Lod\"\n            {{\n                int lod:default:index = {}\n\n                over \"full\"\n                {{\n                    token visibility = \"invisible\"\n                }}\n\n                over \"{}\"\n                {{\n                    token visibility = \"inherited\"\n                }}\n            }}\n        }}\n",
-                usd::prim_coord(*cx),
-                usd::prim_coord(*cz),
-                sel,
-                crate::lod::NAMES[*sel]
-            ));
+        for ((rx, rz), list) in &by_reg {
+            s.push_str(&format!("        over \"r_{}_{}\"\n        {{\n", usd::prim_coord(*rx), usd::prim_coord(*rz)));
+            for (cx, cz, sel) in list {
+                s.push_str(&format!(
+                    "            over \"c_{}_{}\"\n            {{\n                over \"Lod\"\n                {{\n                    int lod:default:index = {}\n\n                    over \"full\"\n                    {{\n                        token visibility = \"invisible\"\n                    }}\n\n                    over \"{}\"\n                    {{\n                        token visibility = \"inherited\"\n                    }}\n                }}\n            }}\n",
+                    usd::prim_coord(*cx),
+                    usd::prim_coord(*cz),
+                    sel,
+                    crate::lod::NAMES[*sel]
+                ));
+            }
+            s.push_str("        }\n");
         }
         s.push_str("    }\n}\n");
         std::fs::write(o.out.join("lod_selection.usda"), &s)?;
@@ -474,7 +522,11 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         esc(&o.world.display().to_string()),
         esc(&o.command_line)
     );
-    total_bytes += usd::write_ref_layer(&o.out.join("world.usda"), &root_refs, &custom)?;
+    if o.lod {
+        total_bytes += usd::write_streaming_world(&o.out.join("world.usda"), &custom, "./materials.usda", &region_keys, &overview_keys)?;
+    } else {
+        total_bytes += usd::write_ref_layer(&o.out.join("world.usda"), &root_refs, &custom)?;
+    }
     let tex_bytes: u64 = std::fs::read_dir(o.out.join("textures"))?.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum();
 
     let no_geom: BTreeSet<String> = reg.snapshot().iter().zip(&baked).filter(|(_, b)| b.no_geometry).map(|(s, _)| s.short_name().to_string()).collect();
@@ -518,6 +570,9 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         "lod_center": [lod_center.0, lod_center.1],
         "lod_distances": o.lod_distances,
         "lod_quads": lod_quads,
+        "chunk_payloads": o.lod,
+        "overview_layers": overview_layers.len(),
+        "overview_quads": overview_quads,
         "lod_selected_counts": [n_exported - lod_selection.len(), lod_selection.iter().filter(|s| s.2 == 1).count(), lod_selection.iter().filter(|s| s.2 == 2).count(), lod_selection.iter().filter(|s| s.2 == 3).count()],
         "emissive_materials": baker.mats.list.iter().filter(|m| m.emissive.is_some()).count(),
         "light_strength": o.light_strength,

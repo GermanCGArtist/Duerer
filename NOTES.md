@@ -1,4 +1,4 @@
-# Dürer v0.1.11 – Notes
+# Dürer v0.1.12 – Notes
 
 (Earlier notes carried over; version additions at the end.)
 
@@ -541,3 +541,41 @@ Requested by the user; these changes are in the home folder, not in `duerrer/`:
 
 * **OCIO:** without `$OCIO` Cycles has no `sRGB` colourspace and reads the textures as linear (washed-out
   colours, warning spam). `tools/usdview_lod.sh` points `OCIO` at Blender's bundled config.
+
+## v0.1.12 (2026-11-05): streaming large exports (payloads + overview)
+
+**Problem:** the 4096×4096 export (65 536 chunks) has ~74 mesh prims per chunk (4 LOD levels × one mesh
+per material), ~4.8 M prims. With references usdview composes all of them on open, whatever LOD is
+visible. **Fix (LOD exports):**
+
+* **Payloads per chunk.** Region layers hold one prim per chunk with `payload = @../chunks/c.X.Z.usdc@
+  </World/Chunks/c_X_Z>` and customData (chunkX/Z, tileX/Z, yMin/yMax), so tools can place unloaded chunks.
+* **Material bindings through a payload:** USD drops relationship targets outside the payload's prim
+  ("refers to a path outside the scope of the payload … Ignoring"). Chunk meshes now bind to
+  `c_X_Z/Looks/<mat>`, Materials with `inherits = </World/Materials/<mat>>`. Inherit arcs to paths outside
+  the payload act as global classes, so the full network (and the Cycles overrides from
+  materials_cycles.usda) composes in. Cost: one Material prim per chunk and material (Storm/Hydra see
+  more material sprims; Blender imports with name-collision handling).
+* **Overview:** the coarsest level (lod3, 8-block cells) of all chunks of an 8×8-chunk tile merged into one
+  mesh per material (`MeshBuf::append`), one USDC layer per region. 4096 area: 1 024 tiles, 1.35 M quads,
+  32 455 meshes, 72 MB. `/World/Overview` is authored invisible; the plugin makes it visible.
+* **Hierarchy matters (measured):** with all 64 region + 81 overview references on `/World`, loading 128
+  chunks took **5.0 s**; USD composes every descendant against all arcs of its ancestors. With one prim per
+  region (`/World/Regions/r_X_Z`, `/World/Overview/r_X_Z`) it takes **0.09 s** (same machine, same load).
+* **Plugin streaming:** tiles whose overview cells would appear larger than 6 px are candidates; the nearest
+  `budget` (default 24 tiles = 1 536 chunks) are loaded, 2 new tiles per 250 ms tick, far ones unloaded
+  (±20 % hysteresis). Loaded tiles hide their overview tile; chunk levels inside are chosen in screen space.
+* **Launcher:** `--unloaded`, `--renderer Storm` (unless `--renderer` given; Cycles via the renderer menu)
+  and `DUERER_LIVE_LOD=1` (plugin switches Live LOD on after start). `DUERER_STREAM=0` = load everything.
+
+**Measured (4096×4096, machine under heavy background load, load average 60–70):**
+
+| | v0.1.10 (references) | v0.1.12 (payloads + overview) |
+|---|---|---|
+| export | 70 s, 6.4 GB | 141 s (load), 8.8 GB (normals split +30 %, Looks) |
+| open (pxr, unloaded) | all 4.8 M prims | 1.4 s, 102 k prims |
+| usdview: open stage / first image | not measured (minutes) | 1.5 s / 4.7 s |
+| stream 24 tiles around camera | – | 12 steps, 0.14 s each |
+| move 1000 blocks | – | 13 steps, 1.8 s |
+
+Non-LOD exports keep the reference layout unchanged.

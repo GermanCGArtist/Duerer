@@ -265,6 +265,20 @@ impl MeshBuf {
         self.quads += 1;
     }
 
+    /// Append all quads of `other`, translated by `off` (merging chunk meshes into a tile mesh).
+    pub fn append(&mut self, other: &MeshBuf, off: [f32; 3]) {
+        for q in 0..other.quads {
+            let mut pos = [[0.0f32; 3]; 4];
+            let mut uv = [[0.0f32; 2]; 4];
+            for i in 0..4 {
+                let p = other.points[other.fvi[q * 4 + i] as usize];
+                pos[i] = [p[0] + off[0], p[1] + off[1], p[2] + off[2]];
+                uv[i] = other.st[other.sti[q * 4 + i] as usize];
+            }
+            self.add(pos, uv, other.normals[other.ni[q] as usize]);
+        }
+    }
+
     pub fn extent(&self) -> ([f32; 3], [f32; 3]) {
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
         for p in &self.points {
@@ -833,5 +847,21 @@ mod tests {
                 assert!((a[0] / l - n[0]).abs() < 1e-6 && (a[1] / l - n[1]).abs() < 1e-6 && (a[2] / l - n[2]).abs() < 1e-6);
             }
         }
+    }
+
+    /// Merging chunk meshes into a tile: same quads, translated, shared points deduplicated.
+    #[test]
+    fn append_translates_and_merges() {
+        let mut a = MeshBuf::default();
+        let c = face_corners(Dir::Up, [0.0; 3], [16.0; 3]).map(|p| p.map(|v| v / 16.0));
+        a.add(c, [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]], Dir::Up.vec());
+        let mut t = MeshBuf::default();
+        t.append(&a, [0.0; 3]);
+        t.append(&a, [1.0, 0.0, 0.0]);
+        assert_eq!(t.quads, 2);
+        assert_eq!(t.points.len(), 6, "the shared edge is merged");
+        let (lo, hi) = t.extent();
+        assert_eq!((lo, hi), ([0.0, 1.0, 0.0], [2.0, 1.0, 1.0]));
+        assert_eq!(t.st.len(), 4);
     }
 }

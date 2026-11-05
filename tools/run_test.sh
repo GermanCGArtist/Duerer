@@ -1,7 +1,8 @@
 #!/bin/zsh
 # Run one test export into export/<version>_<YYYYMMDD-HHMM>_<desc>/ with run.log + verification.
 #
-# usage: tools/run_test.sh <desc> [--render] [--expect x1,z1,x2,z2] -- <duerer export args (without --out)>
+# usage: tools/run_test.sh <desc> [--render] [--no-verify] [--expect x1,z1,x2,z2] -- <duerer export args (without --out)>
+# --no-verify: skip verify_usd.py (it traverses every chunk: hours for 65k-chunk exports)
 set -euo pipefail
 HERE=${0:A:h}
 VER_DIR=${HERE:h}
@@ -12,11 +13,12 @@ PY=$ROOT/.venv-usd/bin/python
 BLENDER="/Applications/Blender 5.app/Contents/MacOS/Blender"
 
 DESC=$1; shift
-RENDER=0; EXPECT=""
+RENDER=0; EXPECT=""; VERIFY=1
 while [[ $# -gt 0 && $1 != "--" ]]; do
   case $1 in
     --render) RENDER=1 ;;
     --expect) EXPECT=$2; shift ;;
+    --no-verify) VERIFY=0 ;;
   esac
   shift
 done
@@ -51,8 +53,12 @@ for k in ['threads','chunks_requested','chunks_loaded_incl_halo','chunks_exporte
   echo "## verify_usd.py"
 } >> $LOG
 set +e
-$PY $HERE/verify_usd.py $RUN/stage/world.usda ${=EXPECT//,/ } > $RUN/verify.txt 2>&1
-VSTATUS=$?
+if [[ $VERIFY == 1 ]]; then
+  $PY $HERE/verify_usd.py $RUN/stage/world.usda ${=EXPECT//,/ } > $RUN/verify.txt 2>&1
+  VSTATUS=$?
+else
+  echo "skipped (--no-verify)" > $RUN/verify.txt; VSTATUS=0
+fi
 set -e
 cat $RUN/verify.txt >> $LOG
 if [[ $RENDER == 1 ]]; then

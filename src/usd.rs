@@ -5,6 +5,7 @@
 //!   world.usda                 root stage: /World references materials.usda + regions/*.usda
 //!   materials.usda             /World/Materials/<mat>   (UsdPreviewSurface + UsdUVTexture)
 //!   regions/r.X.Z.usda         /World references ../chunks/c.X.Z.usda for every chunk in the region
+//!                              (LOD exports: one payload prim per chunk, see write_payload_region)
 //!   chunks/c.X.Z.usda          /World/Chunks/c_X_Z (translate = chunk origin) with one Mesh per material
 //!
 //! Every layer authors the same root prim `/World`, so the reference arcs map /World onto
@@ -16,9 +17,10 @@
 //! Blender's USD importer converts Y-up stages to its Z-up world on import, so north
 //! (−Z in Minecraft) ends up as +Y in Blender.
 //!
-//! TODO(payloads): references were chosen over payloads for v0.1 (simpler, every
-//!   consumer loads everything anyway). Switching `references` → `payload` per region
-//!   is a one-line change once lazy loading / LOD switching matters.
+//! LOD exports (v0.1.12): regions/r.X.Z.usda has one prim per chunk with a *payload* to its
+//!   chunk layer (chunk meshes bind to chunk-local `Looks` materials, see `look_names`), and
+//!   overview/r.X.Z.usdc holds the coarsest LOD merged per 8x8-chunk tile (always loaded,
+//!   authored invisible). Non-LOD exports keep the reference layout below.
 //! TODO(usdc): binary crate output (smaller, faster to load).
 //! TODO(materialx): add a MaterialX (ND_standard_surface / open_pbr) network next to the
 //!   UsdPreviewSurface one.
@@ -239,7 +241,7 @@ mod data {
         }
     }
     /// One mesh prim at `mp` (an absolute prim path, possibly inside a variant).
-    pub fn mesh(d: &mut Data, mp: &str, mat: &Material, m: &MeshBuf) -> Result<()> {
+    pub fn mesh(d: &mut Data, mp: &str, mat: &Material, m: &MeshBuf, binding: &str) -> Result<()> {
         let mpath = sp(mp)?;
         prim(d, &mpath, "Mesh");
         let mut api = ListOp::<Token>::default();
@@ -266,10 +268,34 @@ mod data {
         attr(d, &a("subdivisionScheme")?, "token", tok("none"), None, true);
         let rel = a("material:binding")?;
         d.create_spec(rel.clone(), SpecType::Relationship);
-        set(d, &rel, "targetPaths", Value::PathListOp(ListOp::explicit([sp(&format!("/World/Materials/{}", mat.name))?])));
+        set(d, &rel, "targetPaths", Value::PathListOp(ListOp::explicit([sp(&format!("{binding}/{}", mat.name))?])));
         set(d, &rel, "variability", Value::Variability(Variability::Uniform));
         Ok(())
     }
+    /// `<cpath>/Looks/<mat>` Materials that inherit `/World/Materials/<mat>` (see `LOOKS`).
+    pub fn looks(d: &mut Data, cpath: &str, names: &[&str]) -> Result<()> {
+        let lp = format!("{cpath}/Looks");
+        let l = sp(&lp)?;
+        prim(d, &l, "Scope");
+        set(d, &l, "primChildren", toks(names));
+        for n in names {
+            let mp = sp(&format!("{lp}/{n}"))?;
+            prim(d, &mp, "Material");
+            set(d, &mp, "inheritPaths", Value::PathListOp(ListOp::explicit([sp(&format!("/World/Materials/{n}"))?])));
+        }
+        Ok(())
+    }
+}
+
+/// LOD exports load chunks as payloads (`<chunk layer></World/Chunks/c_X_Z>`). Relationship targets
+/// outside the payload's prim are dropped by USD, so chunk meshes bind to chunk-local Materials in
+/// `Looks` that inherit `/World/Materials/<mat>` (inherit arcs to paths outside the payload act as
+/// global classes and pick up the shared material, including the Cycles overrides).
+fn look_names<'a>(variants: &[Variant<'a>]) -> Vec<&'a str> {
+    let mut v: Vec<&str> = variants.iter().flat_map(|x| x.1.iter().map(|(m, _)| m.name.as_str())).collect();
+    v.sort();
+    v.dedup();
+    v
 }
 
 /// The chunk layer as openusd SdfData, field for field what openusd's USDA parser produces
@@ -309,7 +335,7 @@ pub fn chunk_data(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
         let names: Vec<&str> = variants[0].1.iter().map(|(m, _)| m.name.as_str()).collect();
         set(&mut d, &c, "primChildren", toks(&names));
     } else {
-        set(&mut d, &c, "primChildren", toks(&["Lod", "LodDistance"]));
+        set(&mut d, &c, "primChildren", toks(&["Looks", "Lod", "LodDistance"]));
     }
     set(&mut d, &c, "propertyChildren", toks(&["xformOp:translate", "xformOpOrder"]));
     attr(&mut d, &sp(&format!("{cpath}.xformOp:translate"))?, "double3", Value::Vec3d(Vec3d { x: (cx * 16) as f64, y: 0.0, z: (cz * 16) as f64 }), None, false);
@@ -317,11 +343,13 @@ pub fn chunk_data(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
 
     if variants.len() == 1 {
         for (mat, m) in &variants[0].1 {
-            mesh(&mut d, &format!("{cpath}/{}", mat.name), mat, m)?;
+            mesh(&mut d, &format!("{cpath}/{}", mat.name), mat, m, "/World/Materials")?;
         }
     } else {
         // UsdLod: LOD root "Lod" whose children are the LOD items (index 0 = full detail),
         // plus a distance heuristic. Legacy renderers see only the visible default item.
+        looks(&mut d, &cpath, &look_names(variants))?;
+        let bind = format!("{cpath}/Looks");
         let lp = format!("{cpath}/Lod");
         let lpath = sp(&lp)?;
         prim(&mut d, &lpath, "Xform");
@@ -349,7 +377,7 @@ pub fn chunk_data(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
                 attr(&mut d, &sp(&format!("{ip}.visibility"))?, "token", tok("invisible"), None, false);
             }
             for (mat, m) in meshes {
-                mesh(&mut d, &format!("{ip}/{}", mat.name), mat, m)?;
+                mesh(&mut d, &format!("{ip}/{}", mat.name), mat, m, &bind)?;
             }
         }
         let hp = format!("{cpath}/LodDistance");
@@ -363,7 +391,7 @@ pub fn chunk_data(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
     Ok(d)
 }
 
-fn mesh_text(s: &mut String, mat: &Material, m: &MeshBuf) {
+fn mesh_text(s: &mut String, mat: &Material, m: &MeshBuf, binding: &str) {
     let (lo, hi) = m.extent();
     let _ = write!(s, "\n            def Mesh \"{}\" (\n                prepend apiSchemas = [\"MaterialBindingAPI\"]\n            )\n            {{\n", mat.name);
     s.push_str("                float3[] extent = ");
@@ -385,7 +413,7 @@ fn mesh_text(s: &mut String, mat: &Material, m: &MeshBuf) {
     let c = mat.color;
     let _ = write!(s, "\n                color3f[] primvars:displayColor = [({}, {}, {})] (\n                    interpolation = \"constant\"\n                )\n", c[0], c[1], c[2]);
     s.push_str("                uniform token subdivisionScheme = \"none\"\n");
-    let _ = write!(s, "                rel material:binding = </World/Materials/{}>\n            }}\n", mat.name);
+    let _ = write!(s, "                rel material:binding = <{binding}/{}>\n            }}\n", mat.name);
 }
 
 /// Chunk layer as USDA text (the reference for `chunk_data`).
@@ -408,9 +436,15 @@ pub fn chunk_text(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
     );
     if variants.len() == 1 {
         for (mat, m) in &variants[0].1 {
-            mesh_text(&mut s, mat, m);
+            mesh_text(&mut s, mat, m, "/World/Materials");
         }
     } else {
+        s.push_str("\n            def Scope \"Looks\"\n            {\n");
+        for n in look_names(variants) {
+            let _ = write!(s, "                def Material \"{n}\" (\n                    inherits = </World/Materials/{n}>\n                )\n                {{\n                }}\n");
+        }
+        s.push_str("            }\n");
+        let bind = format!("/World/Chunks/{name}/Looks");
         let _ = write!(s, "\n            def Xform \"Lod\" (\n                prepend apiSchemas = [\"LODRootAPI\"]\n            )\n            {{\n                int lod:default:index = 0\n                rel lod:heuristics = </World/Chunks/{name}/LodDistance>\n");
         for (i, (vname, meshes)) in variants.iter().enumerate() {
             let _ = writeln!(s, "\n                def Xform \"{vname}\"\n                {{");
@@ -418,7 +452,7 @@ pub fn chunk_text(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
                 s.push_str("                    token visibility = \"invisible\"\n");
             }
             for (mat, m) in meshes {
-                mesh_text(&mut s, mat, m);
+                mesh_text(&mut s, mat, m, &bind);
             }
             s.push_str("                }\n");
         }
@@ -432,6 +466,112 @@ pub fn chunk_text(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
     }
     s.push_str("        }\n    }\n}\n");
     s
+}
+
+/// Chunks per overview tile edge (8 chunks = 128 blocks).
+pub const TILE: i32 = 8;
+
+/// One chunk entry of a payload region layer: chunk x/z, height range of its full-detail geometry.
+pub type PayloadChunk = (i32, i32, i32, i32);
+
+/// Region layer of a LOD export: one prim per chunk carrying a **payload** to its chunk layer, plus
+/// customData (chunk coordinates, height range, overview tile) so tools can place unloaded chunks.
+/// `usdview --unloaded` opens such a stage without reading any chunk layer.
+pub fn write_payload_region(path: &Path, chunks: &[PayloadChunk], ext: &str) -> Result<u64> {
+    let mut s = String::with_capacity(256 * chunks.len() + 256);
+    header(&mut s, "");
+    s.push_str("def Xform \"World\"\n{\n    def Scope \"Chunks\"\n    {\n");
+    for &(cx, cz, y0, y1) in chunks {
+        let name = format!("c_{}_{}", prim_coord(cx), prim_coord(cz));
+        let _ = write!(
+            s,
+            "        def Xform \"{name}\" (\n            customData = {{\n                int chunkX = {cx}\n                int chunkZ = {cz}\n                int tileX = {}\n                int tileZ = {}\n                int yMax = {y1}\n                int yMin = {y0}\n            }}\n            prepend payload = @../chunks/c.{cx}.{cz}.{ext}@</World/Chunks/{name}>\n        )\n        {{\n        }}\n",
+            cx.div_euclid(TILE),
+            cz.div_euclid(TILE)
+        );
+    }
+    s.push_str("    }\n}\n");
+    std::fs::write(path, &s)?;
+    Ok(s.len() as u64)
+}
+
+/// One overview tile: tile x/z (in units of `TILE` chunks), height range, merged meshes
+/// (tile-local coordinates, one per material).
+pub type OverviewTile<'a> = (i32, i32, i32, i32, Vec<(&'a Material, &'a MeshBuf)>);
+
+/// Overview layer (always loaded, USDC): `/World/Overview/t_X_Z` with the coarsest LOD of all chunks
+/// of a tile merged into one mesh per material. world.usda references it at
+/// `/World/Overview/r_X_Z` and authors `/World/Overview` invisible, so stages that load every chunk
+/// (Blender, usdrecord, plain usdview) do not show it twice; the usdview plugin makes it visible
+/// and hides the tiles whose chunks it has loaded.
+pub fn write_overview_layer(path: &Path, tiles: &[OverviewTile]) -> Result<u64> {
+    use data::*;
+    let mut d = Data::new();
+    let root = sp("/")?;
+    d.create_spec(root.clone(), SpecType::PseudoRoot);
+    set(&mut d, &root, "defaultPrim", tok("World"));
+    set(&mut d, &root, "metersPerUnit", Value::Double(1.0));
+    set(&mut d, &root, "upAxis", tok("Y"));
+    set(&mut d, &root, "primChildren", toks(&["World"]));
+    let world = sp("/World")?;
+    prim(&mut d, &world, "Xform");
+    set(&mut d, &world, "primChildren", toks(&["Overview"]));
+    let ov = sp("/World/Overview")?;
+    prim(&mut d, &ov, "Scope");
+    let names: Vec<String> = tiles.iter().map(|t| format!("t_{}_{}", prim_coord(t.0), prim_coord(t.1))).collect();
+    let mut children = vec!["Looks"];
+    children.extend(names.iter().map(|s| s.as_str()));
+    set(&mut d, &ov, "primChildren", toks(&children));
+    // referenced at /World/Overview/r_X_Z: bind to layer-local Looks (see `look_names`)
+    let mut looks_list: Vec<&str> = tiles.iter().flat_map(|t| t.4.iter().map(|(m, _)| m.name.as_str())).collect();
+    looks_list.sort();
+    looks_list.dedup();
+    looks(&mut d, "/World/Overview", &looks_list)?;
+    for (t, name) in tiles.iter().zip(&names) {
+        let tp = format!("/World/Overview/{name}");
+        let tpath = sp(&tp)?;
+        prim(&mut d, &tpath, "Xform");
+        let cd: std::collections::HashMap<String, Value> =
+            [("tileX", t.0), ("tileZ", t.1), ("yMin", t.2), ("yMax", t.3), ("tileChunks", TILE)].into_iter().map(|(k, v)| (k.to_string(), Value::Int(v))).collect();
+        set(&mut d, &tpath, "customData", Value::Dictionary(cd));
+        let mnames: Vec<&str> = t.4.iter().map(|(m, _)| m.name.as_str()).collect();
+        set(&mut d, &tpath, "primChildren", toks(&mnames));
+        set(&mut d, &tpath, "propertyChildren", toks(&["xformOp:translate", "xformOpOrder"]));
+        let o = (t.0 * TILE * 16) as f64;
+        let oz = (t.1 * TILE * 16) as f64;
+        attr(&mut d, &sp(&format!("{tp}.xformOp:translate"))?, "double3", Value::Vec3d(Vec3d { x: o, y: 0.0, z: oz }), None, false);
+        attr(&mut d, &sp(&format!("{tp}.xformOpOrder"))?, "token[]", toks(&["xformOp:translate"]), None, true);
+        for (mat, m) in &t.4 {
+            mesh(&mut d, &format!("{tp}/{}", mat.name), mat, m, "/World/Overview/Looks")?;
+        }
+    }
+    let usdc = openusd::sdf::LayerRegistry::find_by_id("usdc").ok_or_else(|| anyhow::anyhow!("openusd: no usdc format"))?;
+    let mut buf = std::io::Cursor::new(Vec::with_capacity(1 << 20));
+    usdc.write(&d, &mut buf).map_err(|e| anyhow::anyhow!("openusd write {}: {e}", path.display()))?;
+    let bytes = buf.into_inner();
+    std::fs::write(path, &bytes)?;
+    Ok(bytes.len() as u64)
+}
+
+/// Root layer of a streaming (LOD) export. Every region is referenced under its own prim
+/// `/World/Regions/r_X_Z` (its chunks become `/World/Regions/r_X_Z/c_X_Z`, each a payload), every
+/// overview layer under `/World/Overview/r_X_Z`. One prim per region instead of all region
+/// references on `/World`: USD composes each chunk prim against every arc of its ancestors, so 145
+/// arcs on /World made loading a chunk ~50x slower (measured: 128 chunks 5 s vs 0.09 s).
+pub fn write_streaming_world(path: &Path, custom: &str, materials: &str, regions: &[(i32, i32)], overviews: &[(i32, i32)]) -> Result<u64> {
+    let mut s = String::new();
+    header(&mut s, custom);
+    let _ = write!(s, "def Xform \"World\" (\n    prepend references = @{materials}@\n)\n{{\n    def Scope \"Regions\"\n    {{\n");
+    for &(rx, rz) in regions {
+        let _ = write!(s, "        def Xform \"r_{}_{}\" (\n            prepend references = @./regions/r.{rx}.{rz}.usda@</World/Chunks>\n        )\n        {{\n        }}\n", prim_coord(rx), prim_coord(rz));
+    }
+    s.push_str("    }\n\n    def Scope \"Overview\"\n    {\n        token visibility = \"invisible\"\n");
+    for &(rx, rz) in overviews {
+        let _ = write!(s, "\n        def Xform \"r_{}_{}\" (\n            prepend references = @./overview/r.{rx}.{rz}.usdc@</World/Overview>\n        )\n        {{\n        }}\n", prim_coord(rx), prim_coord(rz));
+    }
+    s.push_str("    }\n}\n");
+    std::fs::write(path, &s)?;
+    Ok(s.len() as u64)
 }
 
 /// A layer whose /World references a list of other layers (relative paths).

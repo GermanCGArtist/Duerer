@@ -1,4 +1,4 @@
-# Dürer v0.1.11
+# Dürer v0.1.12
 
 Fast, multithreaded CLI that exports Minecraft Java worlds (1.18+, tested with 26.1.2 /
 DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) for Blender (Cycles).
@@ -8,7 +8,7 @@ DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) f
 Requires Rust ≥ 1.96 (openusd's MSRV; tested with cargo 1.99.1).
 
 ```bash
-cd Versions/v0.1.11
+cd Versions/v0.1.12
 cargo build --release
 cp target/release/duerer bin/
 cargo test --release          # 46 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
@@ -88,6 +88,13 @@ duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x
   * **Static selection** (`lod_selection.usda`, a sublayer of `world.usda`): `lod:default:index` + item
     visibility from the distance to `--lod-center`, so Blender (imports visible prims only) and today's
     usdview show one level per chunk without any plugin.
+  * **Streaming (v0.1.12):** in LOD exports every chunk is a USD *payload*, and an always-loaded
+    **overview** holds the coarsest level merged per tile of 8×8 chunks (128×128 blocks). The launcher
+    opens the stage with `--unloaded` in Storm and starts Live LOD: the plugin loads the chunks of the tiles
+    nearest to the camera (menu *Chunk budget 8/24/64/160 tiles*, default 24 = 1536 chunks) and shows the
+    overview everywhere else. A 4096×4096 export opens in ~1.5 s instead of loading 4.8 M prims.
+    `DUERER_STREAM=0 tools/usdview_lod.sh …` loads everything (old behaviour). Without the plugin
+    (Blender, usdrecord, plain usdview) all chunks load and the overview stays hidden.
   * **Fixed camera:** `tools/lod_select.py <stage>/world.usda <name> --eye=x,y,z --target=x,y,z` writes a
     camera-specific selection + camera (`view_<name>.usda`) for `usdrecord` or Blender.
 * `--texture-scale 8` writes nearest-neighbour upscaled PNGs, so renderers that filter linearly
@@ -98,9 +105,12 @@ duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x
 
 ```
 <out>/world.usda          root stage (open this), Y-up, metersPerUnit = 1
+<out>/world_cycles.usda   world.usda + sun/sky + native Cycles materials (for the Cycles Hydra delegate)
 <out>/materials.usda      one UsdPreviewSurface material per texture stack
-<out>/regions/r.X.Z.usda  references the chunk layers of one region
+<out>/regions/r.X.Z.usda  the chunks of one region (references, or payloads with --lod)
 <out>/chunks/c.X.Z.usdc   one layer per chunk (.usda with --format usda): /World/Chunks/c_X_Z, one Mesh per material
+<out>/overview/r.X.Z.usdc (--lod) coarsest level merged per 8x8-chunk tile
+<out>/lod_selection.usda  (--lod) static LOD choice by distance to --lod-center
 <out>/textures/*.png      textures, tint baked in, overlays composited, animated → frame 0
 <out>/export_stats.json   counts, timings, peak memory, skipped blocks, missing textures
 ```
@@ -109,14 +119,20 @@ duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x
 The stage says `upAxis = "Y"`. Blender's USD importer converts it to Z-up, so Minecraft
 (x, y, z) appears in Blender at (x, −z, y), with north pointing to Blender +Y.
 
-**Layers:** every layer defines the same root prim `/World`. The root stage and region layers *reference*
-the next level down. Material bindings use absolute paths `</World/Materials/…>` that stay valid
-through the references. References were chosen over payloads because they are simpler, and
-Blender loads everything anyway. Payloads are a one-line change later.
+**Layers (without `--lod`):** every layer defines the same root prim `/World`. The root stage and region
+layers *reference* the next level down. Material bindings use absolute paths `</World/Materials/…>` that
+stay valid through the references.
+
+**Layers with `--lod` (v0.1.12):** `world.usda` references each region at its own prim
+`/World/Regions/r_X_Z` (chunks become `/World/Regions/r_X_Z/c_X_Z`, each with a payload to its chunk
+layer) and each overview layer at `/World/Overview/r_X_Z` (authored invisible). USD drops relationship
+targets outside a payload/reference, so chunk and overview meshes bind to local `Looks/<mat>`
+Materials that *inherit* `/World/Materials/<mat>` (and with it the Cycles network). One prim per region
+instead of all arcs on `/World` makes loading chunks ~50× faster.
 
 ## Tools
 
-* `tools/run_test.sh <desc> [--render] [--expect x1,z1,x2,z2] -- <export args>`: writes
+* `tools/run_test.sh <desc> [--render] [--no-verify] [--expect x1,z1,x2,z2] -- <export args>`: writes
   `export/<version>_<YYYYMMDD-HHMM>_<desc>/` with `run.log`, `/usr/bin/time -l` output,
   verification and optional Blender renders.
 * `tools/verify_usd.py <world.usda> [x1 z1 x2 z2]`: usdchecker checks (UsdValidation),

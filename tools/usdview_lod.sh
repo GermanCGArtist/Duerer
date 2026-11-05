@@ -4,6 +4,9 @@
 #
 #   tools/usdview_lod.sh <export>/stage/world.usda [usdview options]
 #
+# Opens the stage unloaded (--unloaded) and starts Live LOD: chunks around the camera are loaded,
+# the rest of a LOD export shows the merged overview. DUERER_STREAM=0 = old behaviour (load all).
+#
 # Cycles needs an OpenUSD built with oneTBB (~/USD-onetbb): its precompiled libraries use oneTBB
 # 2022, while ~/USD is built with TBB 2020 and both cannot be loaded into one process.
 # Override the USD install with DUERER_USD=/path/to/usd.
@@ -36,4 +39,15 @@ if [[ "$PXR_PLUGINPATH_NAME" == *cycles* ]]; then
     fi
   done
 fi
-exec "$USD_ROOT/bin/usdview" "${ARGS[@]}"
+# Streaming exports (v0.1.12 LOD): open without loading chunk payloads (the overview is always
+# loaded) and let the plugin load the chunks around the camera. DUERER_STREAM=0 loads everything.
+EXTRA=()
+# Start in Storm (interactive); Cycles is in the Hydra renderer menu. Pass --renderer to override.
+if [[ " ${ARGS[*]} " != *" --renderer "* && " ${ARGS[*]} " != *" -r "* ]]; then
+  EXTRA+=(--renderer Storm)
+fi
+if [[ "${DUERER_STREAM:-1}" == "1" ]]; then
+  EXTRA+=(--unloaded)
+  export DUERER_LIVE_LOD=1
+fi
+exec "$USD_ROOT/bin/usdview" "${EXTRA[@]}" "${ARGS[@]}"

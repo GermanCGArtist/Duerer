@@ -1,5 +1,15 @@
 # Dürer changelog
 
+## v0.1.12 (2026-11-05)
+
+* LOD exports stream: every chunk is a payload under `/World/Regions/r_X_Z/c_X_Z`; an always-loaded
+  overview (coarsest level merged per 8×8-chunk tile) under `/World/Overview/r_X_Z` (authored invisible).
+* Chunk/overview meshes bind to local `Looks` materials inheriting `/World/Materials/<mat>` (bindings
+  across payload boundaries are dropped by USD).
+* usdview plugin loads tiles around the camera (chunk budget menu), hides their overview tiles; launcher
+  opens `--unloaded` in Storm and starts Live LOD. 4096×4096: open 1.5 s, first image 4.7 s.
+* `run_test.sh --no-verify`. 50 tests.
+
 ## v0.1.11 (2026-11-05)
 
 * Sky texture on the DomeLight (Storm no longer warns every frame).
