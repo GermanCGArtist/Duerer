@@ -220,7 +220,9 @@ impl Tile {
 #[derive(Default)]
 pub struct MeshBuf {
     pub points: Vec<[f32; 3]>,
-    pmap: FxHashMap<[i32; 3], u32>,
+    /// point key includes the face's normal id: points are only shared between faces with the
+    /// same normal, so renderers that compute smooth vertex normals still get exact face normals
+    pmap: FxHashMap<[i32; 4], u32>,
     pub fvi: Vec<u32>,
     pub st: Vec<[f32; 2]>,
     stmap: FxHashMap<[i32; 2], u32>,
@@ -235,9 +237,15 @@ const Q: f32 = 4096.0;
 
 impl MeshBuf {
     pub fn add(&mut self, pos: [[f32; 3]; 4], uv: [[f32; 2]; 4], n: [f32; 3]) {
+        let k = [(n[0] * 1000.0).round() as i32, (n[1] * 1000.0).round() as i32, (n[2] * 1000.0).round() as i32];
+        let l = self.normals.len() as u32;
+        let nid = *self.nmap.entry(k).or_insert_with(|| l);
+        if nid == l {
+            self.normals.push(n);
+        }
         for i in 0..4 {
             let p = pos[i];
-            let k = [(p[0] * Q).round() as i32, (p[1] * Q).round() as i32, (p[2] * Q).round() as i32];
+            let k = [(p[0] * Q).round() as i32, (p[1] * Q).round() as i32, (p[2] * Q).round() as i32, nid as i32];
             let l = self.points.len() as u32;
             let id = *self.pmap.entry(k).or_insert_with(|| l);
             if id == l {
@@ -253,13 +261,7 @@ impl MeshBuf {
             }
             self.sti.push(id);
         }
-        let k = [(n[0] * 1000.0).round() as i32, (n[1] * 1000.0).round() as i32, (n[2] * 1000.0).round() as i32];
-        let l = self.normals.len() as u32;
-        let id = *self.nmap.entry(k).or_insert_with(|| l);
-        if id == l {
-            self.normals.push(n);
-        }
-        self.ni.push(id);
+        self.ni.push(nid);
         self.quads += 1;
     }
 
@@ -798,5 +800,38 @@ mod tests {
         // 4 posts x 4 sides; caps: bottom of y=2, top of y=4 and bottom of y=5 (different type
         // and translucent, so both stay), top of y=5. Inner y2|y3 and y3|y4 pairs are gone.
         assert_eq!(m[&3].quads, 16 + 4);
+    }
+
+    /// A block's top and side faces share an edge but must not share vertices: averaging the
+    /// normals per point (what smooth-shading renderers do) has to give the exact face normals.
+    #[test]
+    fn faces_with_different_normals_do_not_share_points() {
+        let mut m = MeshBuf::default();
+        for d in [Dir::Up, Dir::North, Dir::East] {
+            let c = face_corners(d, [0.0; 3], [16.0; 3]).map(|p| p.map(|v| v / 16.0));
+            m.add(c, [[0.0; 2]; 4], d.vec());
+        }
+        // a second, coplanar top face next to the first shares its edge points (same normal)
+        let c = face_corners(Dir::Up, [16.0, 0.0, 0.0], [32.0, 16.0, 16.0]).map(|p| p.map(|v| v / 16.0));
+        m.add(c, [[0.0; 2]; 4], Dir::Up.vec());
+        assert_eq!(m.points.len(), 4 * 3 + 2, "3 faces x 4 corners, + 2 new for the coplanar neighbour");
+        let mut acc = vec![[0f32; 3]; m.points.len()];
+        for q in 0..m.quads {
+            let n = m.normals[m.ni[q] as usize];
+            for c in 0..4 {
+                let a = &mut acc[m.fvi[q * 4 + c] as usize];
+                for i in 0..3 {
+                    a[i] += n[i];
+                }
+            }
+        }
+        for q in 0..m.quads {
+            let n = m.normals[m.ni[q] as usize];
+            for c in 0..4 {
+                let a = acc[m.fvi[q * 4 + c] as usize];
+                let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+                assert!((a[0] / l - n[0]).abs() < 1e-6 && (a[1] / l - n[1]).abs() < 1e-6 && (a[2] / l - n[2]).abs() < 1e-6);
+            }
+        }
     }
 }

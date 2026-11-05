@@ -9,6 +9,7 @@ and writes, next to world.usda:
 Render e.g. with: usdrecord --camera /DuererCam_<name> view_<name>.usda out.png
 """
 import argparse
+import math
 import os
 import sys
 
@@ -30,6 +31,8 @@ def main():
     ap.add_argument("--eye", required=True, type=vec)
     ap.add_argument("--target", required=True, type=vec)
     ap.add_argument("--lens", type=float, default=24.0)
+    ap.add_argument("--pixels", type=float, default=None, help="screen-space LOD: max projected cell size in px (default: authored distances)")
+    ap.add_argument("--height", type=int, default=1080, help="image height in px for --pixels")
     ap.add_argument("--base", default="world.usda", help="layer to put the selection over (world_cycles.usda for Cycles)")
     a = ap.parse_args()
 
@@ -38,7 +41,11 @@ def main():
     out_dir = os.path.dirname(os.path.abspath(a.stage))
     lod_path = os.path.join(out_dir, "lod_%s.usda" % a.name)
     layer = Sdf.Layer.CreateNew(lod_path)
-    sw.update(a.eye, layer)
+    screen = None
+    if a.pixels:
+        vfov = 2 * math.degrees(math.atan(20.25 / (2 * a.lens)))  # camera below: 20.25 mm vertical aperture
+        screen = (vfov, a.height, a.pixels)
+    sw.update(a.eye, layer, screen)
 
     # camera prim in the same layer
     cam_stage = Usd.Stage.Open(layer)

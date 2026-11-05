@@ -144,6 +144,21 @@ pub type Variant<'a> = (&'a str, Vec<(&'a Material, &'a MeshBuf)>);
 pub type LodThresholds = [f32; 3];
 
 /// Heuristic centre (chunk-local): chunk middle in x/z, middle of the full-detail geometry in y.
+/// Height range of the full-detail geometry (floor/ceil), for LOD tools (chunk customData).
+fn y_range(variants: &[Variant]) -> (i32, i32) {
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for (_, m) in &variants[0].1 {
+        let (a, b) = m.extent();
+        lo = lo.min(a[1]);
+        hi = hi.max(b[1]);
+    }
+    if lo <= hi {
+        (lo.floor() as i32, hi.ceil() as i32)
+    } else {
+        (0, 0)
+    }
+}
+
 fn lod_center(variants: &[Variant]) -> [f32; 3] {
     let (mut lo, mut hi) = (f32::MAX, f32::MIN);
     for (_, m) in &variants[0].1 {
@@ -281,7 +296,14 @@ pub fn chunk_data(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
     let cpath = format!("/World/Chunks/{name}");
     let c = sp(&cpath)?;
     prim(&mut d, &c, "Xform");
-    set(&mut d, &c, "customData", Value::Dictionary([("chunkX".to_string(), Value::Int(cx)), ("chunkZ".to_string(), Value::Int(cz))].into_iter().collect()));
+    let mut cd: std::collections::HashMap<String, Value> = [("chunkX".to_string(), Value::Int(cx)), ("chunkZ".to_string(), Value::Int(cz))].into_iter().collect();
+    if variants.len() > 1 {
+        // bounding height of the chunk, so LOD tools need not read every mesh's extent
+        let (y0, y1) = y_range(variants);
+        cd.insert("yMin".to_string(), Value::Int(y0));
+        cd.insert("yMax".to_string(), Value::Int(y1));
+    }
+    set(&mut d, &c, "customData", Value::Dictionary(cd));
     // field order as in v0.1.7 (primChildren before propertyChildren) keeps non-LOD output byte-identical
     if variants.len() == 1 {
         let names: Vec<&str> = variants[0].1.iter().map(|(m, _)| m.name.as_str()).collect();
@@ -372,9 +394,15 @@ pub fn chunk_text(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
     let mut s = String::with_capacity(4096 + quads * 60);
     header(&mut s, "");
     let name = format!("c_{}_{}", prim_coord(cx), prim_coord(cz));
+    let yr = if variants.len() > 1 {
+        let (y0, y1) = y_range(variants);
+        format!("                int yMax = {y1}\n                int yMin = {y0}\n")
+    } else {
+        String::new()
+    };
     let _ = write!(
         s,
-        "def Xform \"World\"\n{{\n    def Scope \"Chunks\"\n    {{\n        def Xform \"{name}\" (\n            customData = {{\n                int chunkX = {cx}\n                int chunkZ = {cz}\n            }}\n        )\n        {{\n            double3 xformOp:translate = ({}, 0, {})\n            uniform token[] xformOpOrder = [\"xformOp:translate\"]\n",
+        "def Xform \"World\"\n{{\n    def Scope \"Chunks\"\n    {{\n        def Xform \"{name}\" (\n            customData = {{\n                int chunkX = {cx}\n                int chunkZ = {cz}\n{yr}            }}\n        )\n        {{\n            double3 xformOp:translate = ({}, 0, {})\n            uniform token[] xformOpOrder = [\"xformOp:translate\"]\n",
         cx * 16,
         cz * 16
     );

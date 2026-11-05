@@ -1,4 +1,4 @@
-# Dürer v0.1.10 – Notes
+# Dürer v0.1.11 – Notes
 
 (Earlier notes carried over; version additions at the end.)
 
@@ -515,3 +515,29 @@ Requested by the user; these changes are in the home folder, not in `duerrer/`:
 * **Terrain cracks:** at chunk borders a coarse side face is kept wherever the real neighbouring terrain is
   lower than the cell, so neighbouring chunks at another level never leave a gap.
 * Unit tests: wall kept at f=2/4/8 with exact extents; LOD water top = 5 + 14/16 at every level.
+
+## v0.1.11 additions (2026-11-05): sky texture, normals, screen-space LOD
+
+* **Sky texture:** Storm warns "Dome light has no texture asset path" every frame for a colour-only
+  DomeLight. `lights.usda` now uses a 128×64 lat-long sky gradient (`textures/sky.png`); 0 warnings.
+* **Normals:** meshes shared points between faces with different normals (a block's top and side).
+  Renderers or importers that compute smooth vertex normals then averaged across block edges (dark,
+  gradient shading). Points are now only shared between faces with the same normal; a test checks that
+  per-point averaging reproduces the exact face normals.
+* **Popping:** distance thresholds switch while a coarse cell is still several pixels on screen. The
+  usdview plugin now selects per chunk the coarsest level whose cells project to ≤ N px
+  (N = 1/3/8, default 3) for the camera's vertical FOV and the viewport height, using the distance to the
+  chunk's bounding box, with ±20 % hysteresis. Consequence (honest): at 1080p / 40° FOV a 2-block cell
+  stays above 3 px until ~1200 blocks away, so a single 512-block region renders entirely in full detail;
+  LODs matter for large exports. `lod_select.py --pixels N --height H` does the same for fixed cameras.
+  Smooth cross-fading between levels is not possible in Storm/Cycles today (UsdLod blendThresholds are not
+  evaluated by Hydra).
+* Chunk prims carry `customData` `yMin`/`yMax` (LOD exports only) so the plugin can build chunk boxes
+  without reading every mesh extent (4.6 s → <1 s for 1024 chunks).
+
+## Large export (v0.1.10, 2026-11-05): 4096 × 4096 blocks with LODs
+`--region=-2304,-2176,1791,1919 --lod`: 64 regions, 65 536 chunk layers, 114.7 M full-detail faces,
+6.74 GB (all four levels), **70 s** on 14 threads (935 chunks/s), peak RSS 1.38 GB.
+
+* **OCIO:** without `$OCIO` Cycles has no `sRGB` colourspace and reads the textures as linear (washed-out
+  colours, warning spam). `tools/usdview_lod.sh` points `OCIO` at Blender's bundled config.

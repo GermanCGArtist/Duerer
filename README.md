@@ -1,4 +1,4 @@
-# Dürer v0.1.10
+# Dürer v0.1.11
 
 Fast, multithreaded CLI that exports Minecraft Java worlds (1.18+, tested with 26.1.2 /
 DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) for Blender (Cycles).
@@ -8,7 +8,7 @@ DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) f
 Requires Rust ≥ 1.96 (openusd's MSRV; tested with cargo 1.99.1).
 
 ```bash
-cd Versions/v0.1.10
+cd Versions/v0.1.11
 cargo build --release
 cp target/release/duerer bin/
 cargo test --release          # 46 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
@@ -79,7 +79,9 @@ duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x
   whose children `full`, `lod1`, `lod2`, `lod3` are the LOD items (the chunk re-voxelised at 1×, 2×, 4×, 8×),
   plus a `LodDistance` prim (`LODDistanceHeuristic`, domain `imaging`, centre = chunk centre, thresholds =
   `--lod-distances`, default **256, 512, 1024** blocks). This is the OpenUSD 26.x standard for camera-based LOD.
-  * **Live switching in usdview:** Hydra does not evaluate UsdLod yet (OpenUSD 26.08: "Hydra support is
+  * **Live switching in usdview** (screen-space since v0.1.11: a chunk switches to a coarser level only when
+    its cells project to ≤ N px for the current camera and window, default 3 px; menu *LOD error 1/3/8 px* or
+    *authored distances*): Hydra does not evaluate UsdLod yet (OpenUSD 26.08: "Hydra support is
     under development"). `tools/usdview_lod.sh <stage>/world.usda` starts usdview with the Dürer plugin:
     menu **Dürer LOD > Live LOD (follow camera)** evaluates the heuristics for the viewport camera (with
     hysteresis) and switches items in the session layer; files on disk are never touched.

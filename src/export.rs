@@ -423,7 +423,17 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         // Sun + sky (UsdLux) so viewers do not fall back to a flat camera headlight. UsdLux units:
         // Hydra delegates scale DistantLight intensity by ~4 and other lights by pi (hdCycles light.cpp),
         // so sun 1.0 / sky 0.25 match the Blender script's sun 3.5 / background 0.8.
-        let lights = "#usda 1.0\n(\n    defaultPrim = \"World\"\n    metersPerUnit = 1\n    upAxis = \"Y\"\n)\n\nover \"World\"\n{\n    def Scope \"Lights\"\n    {\n        def DistantLight \"Sun\"\n        {\n            float inputs:angle = 1\n            color3f inputs:color = (1, 0.96, 0.9)\n            float inputs:intensity = 1\n            float3 xformOp:rotateXYZ = (-50, 35, 0)\n            uniform token[] xformOpOrder = [\"xformOp:rotateXYZ\"]\n        }\n\n        def DomeLight \"Sky\"\n        {\n            color3f inputs:color = (0.55, 0.7, 0.95)\n            float inputs:intensity = 0.25\n        }\n    }\n}\n";
+        let lights = "#usda 1.0\n(\n    defaultPrim = \"World\"\n    metersPerUnit = 1\n    upAxis = \"Y\"\n)\n\nover \"World\"\n{\n    def Scope \"Lights\"\n    {\n        def DistantLight \"Sun\"\n        {\n            float inputs:angle = 1\n            color3f inputs:color = (1, 0.96, 0.9)\n            float inputs:intensity = 1\n            float3 xformOp:rotateXYZ = (-50, 35, 0)\n            uniform token[] xformOpOrder = [\"xformOp:rotateXYZ\"]\n        }\n\n        def DomeLight \"Sky\"\n        {\n            float inputs:intensity = 0.25\n            asset inputs:texture:file = @./textures/sky.png@\n            token inputs:texture:format = \"latlong\"\n        }\n    }\n}\n";
+        // Sky gradient as a lat-long environment texture: Storm needs a texture on a DomeLight
+        // (else it warns every frame), and both Storm and Cycles light from it.
+        let (w, h) = (128u32, 64u32);
+        let sky = image::RgbImage::from_fn(w, h, |_, y| {
+            let v = y as f32 / (h - 1) as f32; // 0 = zenith, 0.5 = horizon, 1 = nadir
+            let mix = |a: [f32; 3], b: [f32; 3], t: f32| [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t.clamp(0.0, 1.0));
+            let c = if v < 0.5 { mix([0.35, 0.55, 0.92], [0.78, 0.86, 0.97], v / 0.5) } else { mix([0.62, 0.62, 0.60], [0.30, 0.29, 0.27], (v - 0.5) / 0.5) };
+            image::Rgb(c.map(|x| (x * 255.0).round() as u8))
+        });
+        sky.save(o.out.join("textures").join("sky.png"))?;
         std::fs::write(o.out.join("lights.usda"), lights)?;
         total_bytes += lights.len() as u64;
         let mut w = String::from("#usda 1.0\n(\n    defaultPrim = \"World\"\n    metersPerUnit = 1\n    upAxis = \"Y\"\n    doc = \"Open this instead of world.usda in renderers that use the Cycles Hydra delegate (native Cycles materials, sun + sky).\"\n    subLayers = [\n        @./lights.usda@,\n        @./materials_cycles.usda@,\n        @./world.usda@\n    ]\n)\n");

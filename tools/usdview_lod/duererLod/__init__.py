@@ -23,6 +23,7 @@ class _Live(object):
         self.stage = None
         self.timer = None
         self.last = None
+        self.max_px = 3.0  # screen-space LOD error; None = authored distance heuristics
 
     def _ensure(self, api):
         import duerer_lod
@@ -33,22 +34,29 @@ class _Live(object):
             self.last = None
         return self.switcher
 
-    def _camera_pos(self, api):
+    def _camera(self, api):
+        """(position, vertical fov in degrees, viewport height in px) or None."""
+        from pxr import Gf
+
         cam = api.currentGfCamera
         if cam is None:
             return None
         p = cam.frustum.GetPosition()
-        return (p[0], p[1], p[2])
+        fov = cam.GetFieldOfView(Gf.Camera.FOVVertical)
+        return (p[0], p[1], p[2]), fov, max(1, api.viewportSize[1])
 
     def tick(self, api, force=False):
         sw = self._ensure(api)
-        pos = self._camera_pos(api)
-        if pos is None:
+        cam = self._camera(api)
+        if cam is None:
             return
-        if not force and self.last is not None and sum((a - b) ** 2 for a, b in zip(pos, self.last)) < 1.0:
-            return  # camera moved less than a block
-        self.last = pos
-        n = sw.update(pos, api.stage.GetSessionLayer())
+        pos, fov, height = cam
+        state = (pos, round(fov, 2), height, self.max_px)
+        if not force and self.last is not None and self.last[1:] == state[1:] and sum((a - b) ** 2 for a, b in zip(pos, self.last[0])) < 1.0:
+            return  # camera moved less than a block, same zoom / window / mode
+        self.last = state
+        screen = (fov, height, self.max_px) if self.max_px else None
+        n = sw.update(pos, api.stage.GetSessionLayer(), screen)
         if n:
             _status(api, "Duerer LOD: %d chunks switched, levels %s" % (n, sw.histogram()))
 
@@ -68,6 +76,15 @@ class _Live(object):
 
     def once(self, api):
         self.tick(api, force=True)
+
+    def set_error(self, px):
+        def run(api):
+            self.max_px = px
+            mode = ("screen space, %g px" % px) if px else "authored distances"
+            _status(api, "Duerer LOD: %s" % mode)
+            self.tick(api, force=True)
+
+        return run
 
     def clear(self, api):
         if self.timer is not None:
@@ -116,6 +133,10 @@ class DuererLodContainer(PluginContainer):
             "DuererLodContainer.once", "Apply LOD at current camera", _LIVE.once, "Evaluate the UsdLod heuristics once")
         self._clear = plugRegistry.registerCommandPlugin(
             "DuererLodContainer.clear", "Clear LOD overrides", _LIVE.clear, "Back to the exported static selection")
+        self._errors = [
+            plugRegistry.registerCommandPlugin("DuererLodContainer.err_%s" % (str(px) if px else "dist"), ("LOD error: %g px" % px) if px else "LOD by authored distances", _LIVE.set_error(px), "LOD selection mode")
+            for px in (1.0, 3.0, 8.0, None)
+        ]
         self._presets = [
             plugRegistry.registerCommandPlugin("DuererLodContainer.cycles_" + n, "Cycles: %s (%d samples)" % (n, p["cycles:samples"]), _apply_preset(n), "Set Cycles render settings")
             for n, p in _PRESETS.items()
@@ -127,6 +148,9 @@ class DuererLodContainer(PluginContainer):
         menu.addItem(self._once)
         menu.addSeparator()
         menu.addItem(self._clear)
+        menu.addSeparator()
+        for e in self._errors:
+            menu.addItem(e)
         menu.addSeparator()
         for p in self._presets:
             menu.addItem(p)

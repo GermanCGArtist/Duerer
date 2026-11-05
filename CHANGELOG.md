@@ -1,5 +1,16 @@
 # Dürer changelog
 
+## v0.1.11 (2026-11-05)
+
+* Sky texture on the DomeLight (Storm no longer warns every frame).
+* Vertices are only shared between faces with the same normal: correct shading in renderers that
+  compute smooth normals.
+* Screen-space LOD switching in the usdview plugin (max projected cell size, default 3 px, with
+  hysteresis) to avoid visible popping; `lod_select.py --pixels`.
+* Chunk `customData` `yMin`/`yMax` for fast LOD bounds. 49 tests.
+* usdview launcher sets `OCIO` to Blender's config, so Cycles finds the `sRGB` colourspace (textures were
+  read as linear).
+
 ## v0.1.10 (2026-11-05)
 
 * **Cycles in usdview:** GPU (Metal) via the launcher; native Cycles materials (pixel-sharp textures,

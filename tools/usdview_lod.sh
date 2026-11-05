@@ -21,7 +21,11 @@ fi
 export PXR_PLUGINPATH_NAME="$PLUG"
 # Cycles picks its device once, when the renderer starts; without this it renders on the CPU.
 export CYCLES_DEVICE="${CYCLES_DEVICE:-METAL}"
-echo "usdview from $USD_ROOT, plugins: $PLUG, Cycles device: $CYCLES_DEVICE" >&2
+# Cycles needs an OCIO config that knows "sRGB" (else: "Colorspace sRGB not found" and wrong texture colours)
+if [[ -z "${OCIO:-}" ]]; then
+  for c in /Applications/Blender*.app/Contents/Resources/*/datafiles/colormanagement/config.ocio(N); do export OCIO="$c"; break; done
+fi
+echo "usdview from $USD_ROOT, plugins: $PLUG, Cycles device: $CYCLES_DEVICE, OCIO: ${OCIO:-none}" >&2
 # With Cycles available, open world_cycles.usda (native Cycles materials) instead of world.usda.
 ARGS=("$@")
 if [[ "$PXR_PLUGINPATH_NAME" == *cycles* ]]; then
