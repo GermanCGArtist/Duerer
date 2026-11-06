@@ -39,6 +39,8 @@ pub struct Node {
     pub hi: [f32; 3],
     pub qo: u32,
     pub qt: u32,
+    /// Gaussian splats after the quads (`--lod-splats` caches; 44 bytes each)
+    pub ns: u32,
     pub blob: Option<Blob>,
     pub children: Vec<u32>,
     pub parent: u32,
@@ -79,13 +81,13 @@ impl Cache {
                 Material { kind: f(0) as u32, emit: f(1), color: [f(2), f(3), f(4)] }
             })
             .collect();
-        // node rows: level, x, z, y0, y1, qo, qt, file, off, len, raw
+        // node rows: level, x, z, y0, y1, qo, qt, file, off, len, raw[, ns]
         let mut map: HashMap<(u32, i32, i32), u32> = HashMap::new();
         let mut nodes: Vec<Node> = Vec::new();
         let mut get = |nodes: &mut Vec<Node>, level: u32, x: i32, z: i32| -> u32 {
             *map.entry((level, x, z)).or_insert_with(|| {
                 let s = node_size(level);
-                nodes.push(Node { level, x, z, lo: [x as f32 * s, f32::MAX, z as f32 * s], hi: [(x + 1) as f32 * s, f32::MIN, (z + 1) as f32 * s], qo: 0, qt: 0, blob: None, children: Vec::new(), parent: u32::MAX });
+                nodes.push(Node { level, x, z, lo: [x as f32 * s, f32::MAX, z as f32 * s], hi: [(x + 1) as f32 * s, f32::MIN, (z + 1) as f32 * s], qo: 0, qt: 0, ns: 0, blob: None, children: Vec::new(), parent: u32::MAX });
                 nodes.len() as u32 - 1
             })
         };
@@ -101,6 +103,7 @@ impl Cache {
             n.hi[1] = g(4) as f32;
             n.qo = g(5) as u32;
             n.qt = g(6) as u32;
+            n.ns = if r.as_array().map_or(0, |a| a.len()) > 11 { g(11) as u32 } else { 0 };
             n.blob = Some(Blob { file: g(7) as u32, off: g(8) as u64, len: g(9) as u32, raw: g(10) as u32 });
             if level < TILE_LEVELS {
                 tiles.insert((x, z));

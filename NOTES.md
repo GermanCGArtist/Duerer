@@ -911,3 +911,98 @@ Based on v0.4.0 (v0.4.1 is the viewer session's splat pass, also based on v0.4.0
 
 Open: baked lighting; glass slightly milky; level 1 has more splats than bulk quads; at level 2/3 thin
 structures become soft puffs (one Gaussian per 4/8-block cell).
+
+## v0.4.1 additions (2026-11-06): splats in the viewer cache and viewer
+
+Made in the viewer session from v0.4.0 (requested by the main session); v0.4.2 (main session) changed
+`splat::build` in parallel, so `src/splat.rs` / `src/vcache.rs` / `src/export.rs` here must be merged into v0.4.x.
+
+**Cache** (`--lod-splats` with `--viewer-cache`/`--cache-only`, the refusal in main.rs is lifted):
+* blobs of levels 1..8 carry `ns` splats after their quads (44 bytes: f32x3 position, snorm16x4 quaternion,
+  f32x3 sd, u8x4 albedo+opacity, u8x8 facing weights); manifest rows get a 12th column `ns` only when > 0.
+  Without `--lod-splats` the cache has the same nodes, quad counts and 11 columns as v0.4.0 (checked on a
+  512×512 area; material order differs between runs in v0.4.0 already).
+* `Splats` gained `albedo` (unlit) and `dirw` (area share facing ±x/±y/±z, from the quad normals) next to the
+  baked `color` (USD unchanged).
+* coarse levels: `splat::Moments` (weight = covered area = opacity·2π·s0·s1, first/second moments relative to
+  the cell corner, shifted exactly when cells merge); `splat::cluster` keeps up to 8 Gaussians per cell and
+  merges only while the merged opacity stays ≥ 0.3. First version merged everything per cell: 256-block cells
+  gave Gaussians ~70 blocks wide with the 0.02 opacity floor, i.e. faint veils (fixed before measuring).
+* 512×512 test: splats per level 1–8 = 309k / 34k / 12k / 5.2k / 2.7k / 0.9k / 148 / 54; cache 91 MB vs 88 MB.
+  1024×1024: 1.03 M / 118k / 43k / 19k / 9.6k / 3.1k / 563 / 178 splats; 301 MB vs 291 MB; export 7.9 s vs 6.9 s.
+
+**Viewer:** splat pipeline in the OIT pass (EWA: Σ2 = J Σ3 Jᵀ with the Jacobian of the projection at the
+centre + 0.3 px², 4-vertex strip over 3σ, Gaussian falloff in the fragment), lit per splat in the vertex
+shader (sun from the facing weights × shadow map at the centre, ambient per direction, fog), cross-fade
+dither like the meshes; splats are alpha-tested (≥ 0.35) into the shadow maps.
+
+**Bugs found on the way (also in v0.3.1):**
+* far shadow cascades were only redrawn when the camera moved; drawn at startup while the coarsest tiles were
+  still fading out, they kept that shadow (a 256-block cube over the glass tower darkened the whole area until
+  the camera moved). Now a far cascade is redrawn once the view's transitions inside it have settled.
+* scripted runs (`--screenshot`, `--bench`) took keyboard/mouse input (typing elsewhere moved the camera or the
+  sun); they now ignore input.
+
+**Check (screenshots in `export/v0.4.1_20261106-1949_glass-512-*-cache/`):** far view (`far.png`) with and without
+splats nearly identical; forced coarse levels (`mid_px40.png`, `--px 40`): with splats the glass tower stays a
+banded see-through tower and the glass walkways stay glass, trees keep their canopies; without splats the
+tower becomes white blocks. Splats line up with the meshes.
+
+**Bench (1024×1024 around the glass towers, `export/v0.4.1_20261106-2002_1024-*-cache/`, 3200×1800):** the
+machine was busy (load 8–13, a Chrome GPU process, storage management on a 99 % full disk), so absolute
+numbers are low and noisy; second run each:
+
+| cache | low | high | turn | horizon | all | splats drawn per frame |
+|---|---|---|---|---|---|---|
+| without splats | 51.6 | 56.0 | 46.0 | 87.5 | 59.8 fps | 0 |
+| with splats | 56.0 | 63.3 | 52.2 | 87.2 | 64.2 fps | 0.03–0.09 M |
+
+Splats cost nothing measurable here (bulk meshes have ~10 % fewer quads). **Not done:** 4096 and whole-world
+benchmarks: the external SSD (`/Volumes/T7_01`) was not mounted and the internal disk has 13 GB free (the
+4096 cache with splats needs ~5 GB plus the comparison cache) – rerun with the SSD on a quiet machine:
+`bin/duerer export ../../exampleworld/bestes_proejct_02 --region=-2304,-2176,1791,1919 --cache-only --lod-splats --out <run>/stage`,
+then `bin/viewer <run>/stage --bench all`.
+
+Debug switches: `DV_NO_SPLATS=1`, `DV_NO_SPLAT_SHADOW=1`, `DV_DEBUG=1` (fade and shadow-cascade counts).
+Open: splats are sorted only by OIT weights (no per-node sort); splat lighting is per splat (flat), no SSAO.
+
+## v0.4.3 (2026-11-06): merge of v0.4.1 (viewer splats) and v0.4.2 (splat generator)
+
+Made in the viewer session: v0.4.2 + the v0.4.1 changes (viewer/, vcache.rs, main.rs taken over; export.rs and
+splat.rs patched, no conflicts). Coarse levels 4–8 merge the per-level splats of level 3, so the dropped-solid
+splats of v0.4.2 (trunks, poles, single blocks) and the grown splats reach the viewer cache automatically.
+`moment_merge_matches_direct_build` now tests the moment maths with hand-made Gaussians (build() grows
+splats since v0.4.2, so a merge of grown halves no longer equals one grown build). 59 tests.
+
+1024×1024 (`export/v0.4.3_20261106-2011_1024-splats-cache/`): splats per level 1–8 = 1.28 M / 176k / 55k / 18k /
+6.9k / 1.8k / 276 / 86 (v0.4.1: 1.03 M / 118k / 43k / 19k / 9.6k / 3.1k / 563 / 178; larger splats merge more
+at the coarse levels); cache 307 MB, export 8.1 s. Forced coarse view (`mid_px40.png`): spires and thin
+pillars of the towers now survive as splats, glass walkways slightly hazier (larger splats). Not benchmarked:
+load average ~30 during the run, SSD still offline.
+
+### v0.4.3: 4096×4096 measured (internal disk, `export/v0.4.3_20261106-2035_4096-{splats,nosplats}-cache/`)
+
+Export 4096×4096 with `--lod-splats`: 94 s, 4.5 GB, peak 2.7 GB (without: 83 s, 4.3 GB). Splats per level 1–8:
+24.2 M / 2.76 M / 840k / 252k / 94k / 27k / 4.6k / 1.2k; bulk quads level 1–3: 21.6 M / 5.1 M / 1.1 M (without
+splats 25.7 M / 6.0 M / 1.35 M). Level 1 has more splats than quads: `build` keeps separate per-direction groups
+at 2-block cells (flagged in v0.4.0).
+
+The machine was busy during all runs (load 5–20; a Chrome tab using the GPU, storage management), so absolute
+numbers are far below the quiet v0.3.1 run (92 fps on the same area). Runs alternated, so the ratio holds:
+
+| run | cache | low | high | turn | horizon | all | splats per frame |
+|---|---|---|---|---|---|---|---|
+| 1/2 | without splats | 29 | 33 | 25 | 78 | 40 fps | 0 |
+| 1/2 | with splats | 21 | 20 | 17 | 45 | 26 fps | 1.5–2.5 M |
+| 3 (optimised) | without splats | 33.7 | 38.9 | 31.5 | 86.6 | 46.3 fps | 0 |
+| 3 (optimised) | with splats | 25.7 | 25.6 | 20.1 | 60.4 | 32.4 fps | 1.0–2.5 M (mean 1.57 M) |
+
+Isolated (horizon, same cache): splats drawn in the view cost ~8 ms GPU for 0.85 M splats, their shadow-map
+pass ~1 ms. Optimisations in the viewer: splat lighting with one shadow tap instead of 3×3 PCF (it runs per
+vertex, 4 per splat), quads at 2.5σ instead of 3σ, sub-pixel splats dropped → ~6 ms. Screenshots
+(`tower_far.png`) of both caches are nearly identical; splats line up with the meshes.
+
+**Verdict:** splats currently cost ~30 % frame time on the 4096 area; on a quiet machine that is roughly
+92 → ~60–65 fps (estimate, not measured). The main lever is the splat count at level 1 (24 M, 1.5–2.5 M
+drawn per frame): merging all directions at level 1 too (as the coarser levels do) or a larger cell would cut
+it ~3×; that is the generator (`splat::build`, main session). Whole world not exported (61 GB+, SSD offline).

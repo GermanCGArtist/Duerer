@@ -25,6 +25,24 @@ fn cascade_lookup(c: u32, rel: vec3<f32>, n: vec3<f32>) -> f32 {
     return sum / 9.0;
 }
 
+// single tap of the smallest covering cascade (splats: evaluated per vertex, millions per frame)
+fn shadow_point(rel: vec3<f32>, n: vec3<f32>) -> f32 {
+    let d = length(rel);
+    for (var c = 0u; c < 4u; c++) {
+        if (d >= g.cascades[c] * 0.92) {
+            continue;
+        }
+        let texel = 2.0 * g.cascade_r[c] / g.misc.x;
+        let s = g.shadow[c] * vec4<f32>(rel + n * texel * 1.5, 1.0);
+        let uv = vec2<f32>(s.x * 0.5 + 0.5, 0.5 - s.y * 0.5);
+        if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || s.z > 1.0 || s.z < 0.0) {
+            continue;
+        }
+        return textureSampleCompareLevel(shadow_map, shadow_cmp, uv, i32(c), s.z - 0.0005);
+    }
+    return 1.0;
+}
+
 fn shadow_at(rel: vec3<f32>, n: vec3<f32>) -> f32 {
     let d = length(rel);
     // smallest cascade that covers the point (far cascades may be a few frames old); over the

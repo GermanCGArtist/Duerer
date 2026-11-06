@@ -253,3 +253,145 @@ fn vs_overlay(v: OIn) -> OOut {
 fn fs_overlay(i: OOut) -> @location(0) vec4<f32> {
     return i.c;
 }
+
+// ---- Gaussian splats (detail blocks of the coarse levels, `--lod-splats`) ----
+// One instance per splat, a 4-vertex strip spanning 3 sigma of the projected 2D Gaussian (EWA:
+// Sigma2 = J Sigma3 J^T with the Jacobian of the projection at the centre, + 0.3 px low-pass).
+// Lit per splat in the vertex shader like the meshes: sun from the facing weights, shadow map at
+// the centre, sky/ground ambient, fog. Blended through the weighted OIT targets.
+
+struct SIn {
+    @location(0) pos: vec3<f32>,     // relative to the node origin (x0, -128, z0)
+    @location(1) rot: vec4<f32>,     // quaternion w, x, y, z
+    @location(2) scale: vec3<f32>,   // standard deviations along the local axes
+    @location(3) col: vec4<f32>,     // unlit albedo, opacity
+    @location(4) d0: vec4<f32>,      // facing weights +x, -x, +y, -y
+    @location(5) d1: vec4<f32>,      // +z, -z
+};
+
+struct SOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) d: vec2<f32>,                          // offset from the centre (px, y up)
+    @location(1) @interpolate(flat) conic: vec3<f32>,   // inverse 2D covariance (xx, xy, yy)
+    @location(2) @interpolate(flat) color: vec4<f32>,   // lit + fogged rgb, opacity
+    @location(3) @interpolate(flat) dist: f32,
+};
+
+fn quat_mat(q0: vec4<f32>) -> mat3x3<f32> {
+    let q = normalize(q0);
+    let w = q.x;
+    let x = q.y;
+    let y = q.z;
+    let z = q.w;
+    return mat3x3<f32>(
+        vec3<f32>(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y)),
+        vec3<f32>(2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x)),
+        vec3<f32>(2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y)),
+    );
+}
+
+// Project splat `s` (camera-relative centre `rel`) with matrix `m`; `half_px` = half the target
+// size in pixels. Returns the corner `corner` of its screen quad.
+fn splat_project(s: SIn, rel: vec3<f32>, m: mat4x4<f32>, half_px: vec2<f32>, corner: u32, max_r: f32) -> SOut {
+    var o: SOut;
+    let clip = m * vec4<f32>(rel, 1.0);
+    if (clip.w <= NEAR) {
+        o.pos = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return o;
+    }
+    let r = quat_mat(s.rot);
+    let sc = max(s.scale, vec3<f32>(1e-4));
+    let rs = mat3x3<f32>(r[0] * sc.x, r[1] * sc.y, r[2] * sc.z);
+    let cov3 = rs * transpose(rs);
+    let r0 = vec3<f32>(m[0][0], m[1][0], m[2][0]);
+    let r1 = vec3<f32>(m[0][1], m[1][1], m[2][1]);
+    let r3 = vec3<f32>(m[0][3], m[1][3], m[2][3]);
+    let w2 = clip.w * clip.w;
+    let jx = (r0 * clip.w - clip.x * r3) / w2 * half_px.x;
+    let jy = (r1 * clip.w - clip.y * r3) / w2 * half_px.y;
+    let a = dot(jx, cov3 * jx) + 0.3;
+    let b = dot(jx, cov3 * jy);
+    let c = dot(jy, cov3 * jy) + 0.3;
+    let det = max(a * c - b * b, 1e-12);
+    o.conic = vec3<f32>(c / det, -b / det, a / det);
+    // eigen axes of the 2D covariance
+    let mid = 0.5 * (a + c);
+    let disc = sqrt(max(mid * mid - det, 0.0));
+    let l1 = mid + disc;
+    let l2 = max(mid - disc, 0.0);
+    var v1 = vec2<f32>(b, l1 - a);
+    if (dot(v1, v1) < 1e-12) {
+        v1 = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), a >= c);
+    }
+    v1 = normalize(v1);
+    let v2 = vec2<f32>(-v1.y, v1.x);
+    // 2.5 sigma (alpha there is 4 % of the centre); sub-pixel splats are dropped (their
+    // contribution is below the 0.3 px low-pass anyway)
+    let e1 = min(2.5 * sqrt(l1), max_r);
+    let e2 = min(2.5 * sqrt(l2), max_r);
+    if (e1 < 0.6) {
+        o.pos = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return o;
+    }
+    let cx = select(-1.0, 1.0, (corner & 1u) != 0u);
+    let cy = select(-1.0, 1.0, (corner & 2u) != 0u);
+    let off = v1 * (cx * e1) + v2 * (cy * e2);
+    o.d = off;
+    o.pos = vec4<f32>(clip.xy + off / half_px * clip.w, clip.z, clip.w);
+    o.dist = length(rel);
+    return o;
+}
+
+@vertex
+fn vs_splat(s: SIn, @builtin(vertex_index) vi: u32) -> SOut {
+    let rel = pc.origin.xyz + s.pos;
+    var o = splat_project(s, rel, g.viewproj, g.screen.xy * 0.5, vi, 2048.0);
+    let l = g.sun.xyz;
+    let sun = s.d0.x * max(l.x, 0.0) + s.d0.y * max(-l.x, 0.0) + s.d0.z * max(l.y, 0.0) + s.d0.w * max(-l.y, 0.0) + s.d1.x * max(l.z, 0.0) + s.d1.y * max(-l.z, 0.0);
+    let amb = s.d0.x * ambient(vec3<f32>(1.0, 0.0, 0.0)) + s.d0.y * ambient(vec3<f32>(-1.0, 0.0, 0.0)) + s.d0.z * ambient(vec3<f32>(0.0, 1.0, 0.0)) + s.d0.w * ambient(vec3<f32>(0.0, -1.0, 0.0)) + s.d1.x * ambient(vec3<f32>(0.0, 0.0, 1.0)) + s.d1.y * ambient(vec3<f32>(0.0, 0.0, -1.0));
+    var sh = 1.0;
+    if (sun > 0.0 && o.pos.w > 0.0) {
+        sh = shadow_point(rel, l);
+    }
+    let albedo = debug_tint(s.col.rgb);
+    let c = albedo * (g.sun_color.rgb * g.sun_color.w * sun * sh + amb);
+    o.color = vec4<f32>(apply_fog(c, rel), s.col.a);
+    return o;
+}
+
+fn splat_alpha(i: SOut) -> f32 {
+    let q = i.conic.x * i.d.x * i.d.x + 2.0 * i.conic.y * i.d.x * i.d.y + i.conic.z * i.d.y * i.d.y;
+    return i.color.a * exp(-0.5 * q);
+}
+
+@fragment
+fn fs_splat(i: SOut) -> OitOut {
+    if (!fade_keep(i.pos.xy)) {
+        discard;
+    }
+    let a = min(splat_alpha(i), 0.99);
+    if (a < 1.0 / 255.0) {
+        discard;
+    }
+    let w = clamp(a * 10.0 / (1e-5 + pow(i.dist / 10.0, 2.0) + pow(i.dist / 400.0, 6.0)), 1e-2, 3e3);
+    var o: OitOut;
+    o.accum = vec4<f32>(i.color.rgb * a, a) * w;
+    o.reveal = vec4<f32>(a);
+    return o;
+}
+
+// splats in the shadow maps: orthographic projection, alpha-tested at 0.35
+@vertex
+fn vs_splat_shadow(s: SIn, @builtin(vertex_index) vi: u32) -> SOut {
+    let rel = pc.origin.xyz + s.pos;
+    var o = splat_project(s, rel, g.shadow[u32(pc.info.z)], vec2<f32>(g.misc.x * 0.5), vi, 256.0);
+    o.color = vec4<f32>(0.0, 0.0, 0.0, s.col.a);
+    return o;
+}
+
+@fragment
+fn fs_splat_shadow(i: SOut) {
+    if (!fade_keep(i.pos.xy) || splat_alpha(i) < 0.35) {
+        discard;
+    }
+}
