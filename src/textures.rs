@@ -54,6 +54,10 @@ pub struct Material {
     /// Alpha coverage of the texture (0..1): share of visible texels (cutout) or mean alpha
     /// (translucent); 1 for opaque and flat materials. Used for Gaussian-splat opacity.
     pub coverage: f32,
+    /// PBR maps from the resource pack (LabPBR `_n` / `_s` of the base layer), converted:
+    /// tangent-space normal map (OpenGL, RGB) and occlusion/roughness/metallic (R/G/B).
+    pub normal_map: Option<String>,
+    pub orm_map: Option<String>,
 }
 
 pub struct Materials {
@@ -67,6 +71,12 @@ pub struct Materials {
     scale: u32,
     pub missing_textures: Vec<String>,
     pub animated_cropped: Vec<String>,
+    /// Use LabPBR maps (`<tex>_n.png`, `<tex>_s.png`) when the assets provide them.
+    pub pbr: bool,
+    /// Emission strength for LabPBR-emissive texels of blocks that emit no light in the game.
+    pub pbr_emission: f32,
+    /// counters for the export stats: materials with normal / specular maps
+    pub pbr_counts: [usize; 2],
 }
 
 /// Emission texture for a material: all visible pixels (Full) or only the bright ones (Masked,
@@ -87,6 +97,58 @@ pub fn emission_image(img: &RgbaImage, mode: crate::light::EmitMode) -> (RgbaIma
         };
     }
     (out, n as f32 / (img.width() * img.height()).max(1) as f32)
+}
+
+/// LabPBR normal map (`_n`: R = X, G = Y in DirectX orientation, B = ambient occlusion, A = height)
+/// -> standard OpenGL tangent-space normal map (RGB = n * 0.5 + 0.5, Z rebuilt, Y flipped).
+/// Measured on Vanilla Mashup: green correlates with the height map's slope like DirectX (Y down).
+pub fn labpbr_normal(n: &RgbaImage) -> RgbaImage {
+    let mut out = RgbaImage::new(n.width(), n.height());
+    for (o, p) in out.pixels_mut().zip(n.pixels()) {
+        let x = p[0] as f32 / 255.0 * 2.0 - 1.0;
+        let y = -(p[1] as f32 / 255.0 * 2.0 - 1.0);
+        let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+        let l = (x * x + y * y + z * z).sqrt().max(1e-6);
+        let enc = |v: f32| ((v / l * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+        *o = image::Rgba([enc(x), enc(y), enc(z), 255]);
+    }
+    out
+}
+
+/// Occlusion / roughness / metallic (R / G / B, linear) from LabPBR maps:
+/// occlusion = `_n` blue (255 without normal map), roughness = (1 - smoothness)^2 with smoothness =
+/// `_s` red (0.9 without specular map, Dürer's default), metallic = 1 where `_s` green >= 230
+/// (LabPBR "hardcoded metals" and albedo-as-F0), else 0.
+pub fn labpbr_orm(n: Option<&RgbaImage>, s: Option<&RgbaImage>, dim: (u32, u32)) -> RgbaImage {
+    let mut out = RgbaImage::new(dim.0, dim.1);
+    for (i, o) in out.pixels_mut().enumerate() {
+        let (x, y) = (i as u32 % dim.0, i as u32 / dim.0);
+        let ao = n.map(|n| n.get_pixel(x, y)[2]).unwrap_or(255);
+        let (rough, metal) = match s {
+            Some(s) => {
+                let p = s.get_pixel(x, y);
+                let sm = p[0] as f32 / 255.0;
+                (((1.0 - sm) * (1.0 - sm) * 255.0).round() as u8, if p[1] >= 230 { 255 } else { 0 })
+            }
+            None => ((0.9f32 * 255.0) as u8, 0),
+        };
+        *o = image::Rgba([ao, rough, metal, 255]);
+    }
+    out
+}
+
+/// LabPBR emission: `_s` alpha 0..254 = emission strength 0..1 (255 = none). Returns the emission
+/// image (albedo x strength) and the mean strength, or None when nothing emits.
+pub fn labpbr_emission(albedo: &RgbaImage, s: &RgbaImage) -> Option<(RgbaImage, f32)> {
+    let mut out = RgbaImage::new(albedo.width(), albedo.height());
+    let mut sum = 0f32;
+    for ((o, a), sp) in out.pixels_mut().zip(albedo.pixels()).zip(s.pixels()) {
+        let e = if sp[3] < 255 && a[3] > 0 { sp[3] as f32 / 254.0 } else { 0.0 };
+        sum += e;
+        *o = image::Rgba([(a[0] as f32 * e) as u8, (a[1] as f32 * e) as u8, (a[2] as f32 * e) as u8, 255]);
+    }
+    let frac = sum / (albedo.width() * albedo.height()).max(1) as f32;
+    (frac > 0.002).then_some((out, frac))
 }
 
 pub fn sanitize(s: &str) -> String {
@@ -113,6 +175,9 @@ impl Materials {
             scale: scale.max(1),
             light_strength: 4.0,
             missing_textures: Vec::new(),
+            pbr: true,
+            pbr_emission: 1.0,
+            pbr_counts: [0; 2],
             animated_cropped: Vec::new(),
         }
     }
@@ -127,6 +192,25 @@ impl Materials {
         }
         self.names.insert(n.clone());
         n
+    }
+
+    /// Optional companion map (`<tex>_n`, `<tex>_s`): like `load`, but a missing file is normal.
+    fn load_opt(&mut self, assets: &Assets, tex: &str) -> Option<RgbaImage> {
+        if let Some(i) = self.images.get(tex) {
+            return i.clone();
+        }
+        let (ns, p) = split_id(tex);
+        let img = assets.read(&format!("assets/{ns}/textures/{p}.png")).and_then(|b| image::load_from_memory(&b).ok()).map(|i| i.to_rgba8());
+        let img = img.map(|i| {
+            let (w, h) = i.dimensions();
+            if h > w && h % w == 0 {
+                image::imageops::crop_imm(&i, 0, 0, w, w).to_image()
+            } else {
+                i
+            }
+        });
+        self.images.insert(tex.to_string(), img.clone());
+        img
     }
 
     fn load(&mut self, assets: &Assets, tex: &str) -> Option<RgbaImage> {
@@ -160,7 +244,7 @@ impl Materials {
         }
         let name = self.unique_name(key);
         let id = self.list.len() as u32;
-        self.list.push(Material { name, file: None, kind, color, layers: vec![], force: Some(kind), emissive: None, coverage: 1.0 });
+        self.list.push(Material { name, file: None, kind, color, layers: vec![], force: Some(kind), emissive: None, coverage: 1.0, normal_map: None, orm_map: None });
         self.map.insert(k, id);
         id
     }
@@ -226,7 +310,7 @@ impl Materials {
         let name = self.unique_name(&name_base);
         let id = self.list.len() as u32;
         let mat = match base {
-            None => Material { name, file: None, kind: force.unwrap_or(MatKind::Opaque), color: [1.0, 0.0, 1.0], layers: layers.to_vec(), force, emissive: None, coverage: 1.0 },
+            None => Material { name, file: None, kind: force.unwrap_or(MatKind::Opaque), color: [1.0, 0.0, 1.0], layers: layers.to_vec(), force, emissive: None, coverage: 1.0, normal_map: None, orm_map: None },
             Some(img) => {
                 let (mut sum, mut n) = ([0f64; 3], 0f64);
                 let (mut any_partial, mut any_zero) = (false, false);
@@ -261,15 +345,57 @@ impl Materials {
                 };
                 let rel = format!("textures/{name}.png");
                 let out = self.out_root.join(&rel);
+                let scale = self.scale;
                 let up = |i: &RgbaImage| -> RgbaImage {
-                    if self.scale > 1 {
-                        image::imageops::resize(i, i.width() * self.scale, i.height() * self.scale, image::imageops::FilterType::Nearest)
+                    if scale > 1 {
+                        image::imageops::resize(i, i.width() * scale, i.height() * scale, image::imageops::FilterType::Nearest)
                     } else {
                         i.clone()
                     }
                 };
-                let emissive = match emit {
-                    Some(e) => {
+                // LabPBR maps of the base layer (first layer of the stack), sized like the albedo
+                let base_tex = layers.first().map(|l| l.tex.clone()).unwrap_or_default();
+                let (nmap, smap) = if self.pbr && !base_tex.is_empty() {
+                    let fit = |m: RgbaImage| if m.dimensions() != img.dimensions() { image::imageops::resize(&m, img.width(), img.height(), image::imageops::FilterType::Nearest) } else { m };
+                    (self.load_opt(assets, &format!("{base_tex}_n")).map(fit), self.load_opt(assets, &format!("{base_tex}_s")).map(fit))
+                } else {
+                    (None, None)
+                };
+                let normal_map = match &nmap {
+                    Some(n) => {
+                        let rel = format!("textures/{name}_n.png");
+                        up(&labpbr_normal(n)).save(self.out_root.join(&rel))?;
+                        self.pbr_counts[0] += 1;
+                        Some(rel)
+                    }
+                    None => None,
+                };
+                let orm_map = if nmap.is_some() || smap.is_some() {
+                    let rel = format!("textures/{name}_orm.png");
+                    up(&labpbr_orm(nmap.as_ref(), smap.as_ref(), img.dimensions())).save(self.out_root.join(&rel))?;
+                    if smap.is_some() {
+                        self.pbr_counts[1] += 1;
+                    }
+                    Some(rel)
+                } else {
+                    None
+                };
+                // LabPBR emission (specular alpha < 255) replaces the bright-pixel guess
+                let pbr_emit = smap.as_ref().and_then(|s| labpbr_emission(&img, s));
+                let emissive = match (emit, pbr_emit) {
+                    (Some(e), Some((eimg, frac))) => {
+                        let boost = (0.25 / frac.max(1e-3)).clamp(1.0, 30.0);
+                        let erel = format!("textures/{name}_emit.png");
+                        up(&eimg).save(self.out_root.join(&erel))?;
+                        Some((erel, self.light_strength * e.level as f32 / 15.0 * boost))
+                    }
+                    (None, Some((eimg, _))) if self.pbr_emission > 0.0 => {
+                        let erel = format!("textures/{name}_emit.png");
+                        up(&eimg).save(self.out_root.join(&erel))?;
+                        Some((erel, self.pbr_emission))
+                    }
+                    (None, _) => None,
+                    (Some(e), None) => {
                         let (eimg, frac) = emission_image(&img, e.mode);
                         if frac > 0.0 {
                             // Small glowing areas (torch flame) get a boost so their light output
@@ -285,10 +411,9 @@ impl Materials {
                             None
                         }
                     }
-                    None => None,
                 };
                 up(&img).save(&out)?;
-                Material { name, file: Some(rel), kind, color, layers: layers.to_vec(), force, emissive, coverage }
+                Material { name, file: Some(rel), kind, color, layers: layers.to_vec(), force, emissive, coverage, normal_map, orm_map }
             }
         };
         self.list.push(mat);
@@ -298,5 +423,45 @@ impl Materials {
 
     pub fn kind(&self, id: u32) -> MatKind {
         self.list[id as usize].kind
+    }
+}
+
+#[cfg(test)]
+mod pbr_tests {
+    use super::*;
+
+    fn px(r: u8, g: u8, b: u8, a: u8) -> RgbaImage {
+        RgbaImage::from_pixel(1, 1, image::Rgba([r, g, b, a]))
+    }
+
+    #[test]
+    fn flat_normal_stays_flat_and_y_is_flipped() {
+        let flat = labpbr_normal(&px(128, 128, 255, 255));
+        let p = flat.get_pixel(0, 0);
+        assert!((p[0] as i32 - 128).abs() <= 1 && (p[1] as i32 - 128).abs() <= 1 && p[2] >= 254, "{p:?}");
+        // LabPBR (DirectX) green up = surface tilted towards image-down -> OpenGL green down
+        let tilted = labpbr_normal(&px(128, 200, 255, 255));
+        assert!(tilted.get_pixel(0, 0)[1] < 100, "{:?}", tilted.get_pixel(0, 0));
+    }
+
+    #[test]
+    fn orm_maps_smoothness_metal_and_occlusion() {
+        let n = px(128, 128, 90, 255); // occlusion 90
+        let iron = labpbr_orm(Some(&n), Some(&px(222, 255, 0, 255)), (1, 1));
+        let p = iron.get_pixel(0, 0);
+        let rough = ((1.0f32 - 222.0 / 255.0).powi(2) * 255.0).round() as u8;
+        assert_eq!((p[0], p[1], p[2]), (90, rough, 255));
+        let stone = labpbr_orm(None, Some(&px(86, 0, 0, 255)), (1, 1));
+        assert_eq!(stone.get_pixel(0, 0)[2], 0, "dielectric");
+        assert_eq!(stone.get_pixel(0, 0)[0], 255, "no occlusion without a normal map");
+    }
+
+    #[test]
+    fn emission_from_specular_alpha() {
+        let albedo = px(200, 100, 50, 255);
+        assert!(labpbr_emission(&albedo, &px(0, 0, 0, 255)).is_none(), "255 = no emission");
+        let (e, frac) = labpbr_emission(&albedo, &px(0, 0, 0, 127)).unwrap();
+        assert!((frac - 0.5).abs() < 0.01);
+        assert_eq!(e.get_pixel(0, 0)[0], 100);
     }
 }

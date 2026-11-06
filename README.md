@@ -1,4 +1,4 @@
-# Dürer v0.4.2
+# Dürer v0.5.0
 
 Fast, multithreaded CLI that exports Minecraft Java worlds (1.18+, tested with 26.1.2 /
 DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) for Blender (Cycles).
@@ -10,10 +10,10 @@ Since v0.2.0 it also writes a GPU-ready cache for **`viewer`**, a real-time rast
 Requires Rust ≥ 1.96 (openusd's MSRV; tested with cargo 1.99.1).
 
 ```bash
-cd Versions/v0.4.2
+cd Versions/v0.5.0
 cargo build --release         # workspace: duerer (exporter) + viewer
 cp target/release/duerer target/release/viewer bin/
-cargo test --release -p duerer   # 57 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
+cargo test --release -p duerer   # 60 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
 ```
 
 `bin/duerer` and `bin/viewer` are the built binaries of this version (macOS arm64). You can delete `target/` to
@@ -28,6 +28,7 @@ duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x
               [--client-jar <jar>] [--no-textures] [--no-cave-cull] [--no-wall-seeds]
               [--open-edges] [--water-opacity F] [--format usdc|usda] [--no-greedy] [--no-biome-tint] [--biome-blend R] [--tint-step S] [--light-strength K] [--no-emission]
               [--lod] [--lod-center=x,z] [--lod-distances d1,d2,d3] [--lod-splats] [--texture-scale N]
+              [--no-pbr] [--pbr-emission K]
               [--viewer-cache] [--cache-only]
 ```
 
@@ -111,6 +112,25 @@ duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x
   stay crisp. Alternatively set Image Texture interpolation to *Closest* in Blender
   (`tools/blender_render.py` does that).
 
+### Resource packs and PBR (v0.5.0)
+
+`--resourcepack <pack.zip|dir>` (repeatable, first = highest priority, the client jar is the fallback) has
+worked since v0.1: textures, block models and blockstates of the pack replace the vanilla ones. Since v0.5.0
+**LabPBR** maps are used too (the format of most PBR packs and shader packs; tested with *Vanilla Mashup 1.5*
+from Modrinth, `~/Library/Application Support/ModrinthApp/profiles/<profile>/resourcepacks/`):
+
+| pack file | channels | becomes |
+|---|---|---|
+| `<tex>_n.png` | R,G normal X,Y (DirectX, Y down), B AO, A height | `textures/<mat>_n.png`: OpenGL tangent-space normal map (Y flipped, Z rebuilt) |
+| `<tex>_s.png` | R smoothness, G F0/metal (≥ 230 = metal), B porosity/SSS, A emission (255 = none) | `textures/<mat>_orm.png`: R occlusion (from `_n` B), G roughness = (1 − smoothness)², B metallic; emission texture from A |
+
+UsdPreviewSurface gets `normal` (UsdUVTexture, raw, scale 2 / bias −1), `roughness`, `metallic`, `occlusion`;
+the native Cycles network (`materials_cycles.usda`) gets the same via `cycles_normal_map` (tangent, UV `st`)
+and `cycles_separate_color`. Emission from the pack replaces Dürer's bright-pixel guess on light blocks and
+makes other blocks glow (`--pbr-emission K`, default 1, 0 = off). PBR maps of the *base* texture layer are
+used (tint overlays such as the grass side overlay have none). `--no-pbr` ignores them. Not used: height
+(parallax), porosity/subsurface, F0 of non-metals, OptiFine connected textures (CTM) and the viewer cache.
+
 ### Hybrid LODs: meshes + Gaussian splats (`--lod-splats`, v0.4.0)
 
 Coarse re-voxelisation turns trees into leaf cubes and one-block glass walls into solid slabs. With
@@ -170,7 +190,7 @@ instead of all arcs on `/World` makes loading chunks ~50× faster.
 ## Viewer
 
 ```bash
-cd Versions/v0.4.2
+cd Versions/v0.5.0
 duerer export <world> --out <out> --cache-only [--region=…]      # or --viewer-cache next to the USD export
 cargo run --release -p viewer -- <out>                            # <out> or <out>/viewer_cache
 ```

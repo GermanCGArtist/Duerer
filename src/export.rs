@@ -51,6 +51,9 @@ pub struct Options {
     pub cache_only: bool,
     /// Hybrid LODs: detail states become Gaussian splats in the coarse levels (see splat.rs).
     pub lod_splats: bool,
+    /// Resource-pack PBR maps (LabPBR) -> normal / ORM textures and emission.
+    pub pbr: bool,
+    pub pbr_emission: f32,
 }
 
 /// Non-empty meshes of a chunk with their materials, sorted by material name.
@@ -160,6 +163,8 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
     let reg = Registry::new();
     let mut mats = Materials::new(o.out.clone(), o.texture_scale);
     mats.light_strength = o.light_strength;
+    mats.pbr = o.pbr;
+    mats.pbr_emission = o.pbr_emission;
     let mut baker = Baker::new(&assets, mats);
     baker.emission = o.emission;
     let mut baked: Vec<Baked> = Vec::new();
@@ -676,6 +681,8 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         "overview_layers": overview_layers.len(),
         "overview_quads": overview_quads,
         "lod_selected_counts": [n_exported - lod_selection.len(), lod_selection.iter().filter(|s| s.2 == 1).count(), lod_selection.iter().filter(|s| s.2 == 2).count(), lod_selection.iter().filter(|s| s.2 == 3).count()],
+        "pbr": o.pbr,
+        "pbr_materials_normal_specular": baker.mats.pbr_counts,
         "emissive_materials": baker.mats.list.iter().filter(|m| m.emissive.is_some()).count(),
         "light_strength": o.light_strength,
         "block_entity_extras": extra_count,

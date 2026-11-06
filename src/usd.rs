@@ -686,18 +686,31 @@ pub fn write_ref_layer(path: &Path, refs: &[String], custom: &str) -> Result<u64
 /// emission connection (mapped to the old socket name) and texture scale, and filters linearly.
 /// Other renderers (Storm, Blender) ignore this output and keep using UsdPreviewSurface.
 fn write_cycles_network(s: &mut String, m: &Material, base: &str, water_opacity: f32) {
-    let tex = |s: &mut String, name: &str, file: &str| {
+    let tex_cs = |s: &mut String, name: &str, file: &str, cs: &str| {
         let _ = write!(
             s,
-            "\n            def Shader \"{name}\"\n            {{\n                uniform token info:id = \"cycles_image_texture\"\n                asset inputs:filename = @./{file}@\n                token inputs:interpolation = \"closest\"\n                token inputs:extension = \"periodic\"\n                string inputs:colorspace = \"sRGB\"\n                float3 inputs:vector.connect = <{base}/CyclesUV.outputs:UV>\n                color3f outputs:color\n                float outputs:alpha\n            }}\n"
+            "\n            def Shader \"{name}\"\n            {{\n                uniform token info:id = \"cycles_image_texture\"\n                asset inputs:filename = @./{file}@\n                token inputs:interpolation = \"closest\"\n                token inputs:extension = \"periodic\"\n                string inputs:colorspace = \"{cs}\"\n                float3 inputs:vector.connect = <{base}/CyclesUV.outputs:UV>\n                color3f outputs:color\n                float outputs:alpha\n            }}\n"
         );
     };
+    let tex = |s: &mut String, name: &str, file: &str| tex_cs(s, name, file, "sRGB");
+    // data textures (normal, occlusion/roughness/metallic) must not be colour-managed
+    let tex_raw = |s: &mut String, name: &str, file: &str| tex_cs(s, name, file, "__builtin_raw");
+    let pbr = m.file.is_some();
+    let (orm, nrm) = (m.orm_map.as_ref().filter(|_| pbr), m.normal_map.as_ref().filter(|_| pbr));
     let (rough, ior) = match m.kind {
         MatKind::Water => (0.05, 1.33),
         MatKind::Translucent => (0.1, 1.5),
         _ => (0.9, 1.5),
     };
-    let _ = write!(s, "\n            def Shader \"CyclesBsdf\"\n            {{\n                uniform token info:id = \"cycles_principled_bsdf\"\n                float inputs:roughness = {rough}\n                float inputs:ior = {ior}\n");
+    let _ = write!(s, "\n            def Shader \"CyclesBsdf\"\n            {{\n                uniform token info:id = \"cycles_principled_bsdf\"\n                float inputs:ior = {ior}\n");
+    if orm.is_some() {
+        let _ = writeln!(s, "                float inputs:roughness.connect = <{base}/CyclesORMSep.outputs:g>\n                float inputs:metallic.connect = <{base}/CyclesORMSep.outputs:b>");
+    } else {
+        let _ = writeln!(s, "                float inputs:roughness = {rough}");
+    }
+    if nrm.is_some() {
+        let _ = writeln!(s, "                normal3f inputs:normal.connect = <{base}/CyclesNormalMap.outputs:normal>");
+    }
     let c = m.color;
     match &m.file {
         Some(_) => {
@@ -735,6 +748,14 @@ fn write_cycles_network(s: &mut String, m: &Material, base: &str, water_opacity:
         }
         if let Some((efile, _)) = &m.emissive {
             tex(s, "CyclesEmission", efile);
+        }
+        if let Some(of) = orm {
+            tex_raw(s, "CyclesORM", of);
+            let _ = write!(s, "\n            def Shader \"CyclesORMSep\"\n            {{\n                uniform token info:id = \"cycles_separate_color\"\n                color3f inputs:color.connect = <{base}/CyclesORM.outputs:color>\n                float outputs:r\n                float outputs:g\n                float outputs:b\n            }}\n");
+        }
+        if let Some(nf) = nrm {
+            tex_raw(s, "CyclesNormalTex", nf);
+            let _ = write!(s, "\n            def Shader \"CyclesNormalMap\"\n            {{\n                uniform token info:id = \"cycles_normal_map\"\n                token inputs:space = \"tangent\"\n                string inputs:attribute = \"st\"\n                color3f inputs:color.connect = <{base}/CyclesNormalTex.outputs:color>\n                normal3f outputs:normal\n            }}\n");
         }
     }
 }
@@ -785,7 +806,15 @@ pub fn write_materials(path: &Path, mats: &[Material], water_opacity: f32, bind_
             MatKind::Translucent => (0.1, 1.5),
             _ => (0.9, 1.5),
         };
-        let _ = writeln!(s, "                float inputs:roughness = {rough}\n                float inputs:metallic = 0\n                float inputs:ior = {ior}");
+        if m.orm_map.is_some() && m.file.is_some() {
+            // resource pack PBR (LabPBR, converted): occlusion / roughness / metallic in R / G / B
+            let _ = writeln!(s, "                float inputs:roughness.connect = <{base}/ORM.outputs:g>\n                float inputs:metallic.connect = <{base}/ORM.outputs:b>\n                float inputs:occlusion.connect = <{base}/ORM.outputs:r>\n                float inputs:ior = {ior}");
+        } else {
+            let _ = writeln!(s, "                float inputs:roughness = {rough}\n                float inputs:metallic = 0\n                float inputs:ior = {ior}");
+        }
+        if m.normal_map.is_some() && m.file.is_some() {
+            let _ = writeln!(s, "                normal3f inputs:normal.connect = <{base}/Normal.outputs:rgb>");
+        }
         match (m.kind, &m.file) {
             (MatKind::Cutout, Some(_)) => {
                 let _ = writeln!(s, "                float inputs:opacity.connect = <{base}/Texture.outputs:a>\n                float inputs:opacityThreshold = 0.5");
@@ -825,6 +854,20 @@ pub fn write_materials(path: &Path, mats: &[Material], water_opacity: f32, bind_
                 "\n            def Shader \"Texture\"\n            {{\n                uniform token info:id = \"UsdUVTexture\"\n                asset inputs:file = @./{file}@\n                float2 inputs:st.connect = <{base}/Primvar.outputs:result>\n                token inputs:wrapS = \"repeat\"\n                token inputs:wrapT = \"repeat\"\n                token inputs:sourceColorSpace = \"sRGB\"\n                float3 outputs:rgb\n                float outputs:a\n            }}\n\n            def Shader \"Primvar\"\n            {{\n                uniform token info:id = \"UsdPrimvarReader_float2\"\n                string inputs:varname = \"st\"\n                float2 outputs:result\n            }}\n"
             );
         }
+        if m.file.is_some() {
+            if let Some(nf) = &m.normal_map {
+                let _ = write!(
+                    s,
+                    "\n            def Shader \"Normal\"\n            {{\n                uniform token info:id = \"UsdUVTexture\"\n                asset inputs:file = @./{nf}@\n                float2 inputs:st.connect = <{base}/Primvar.outputs:result>\n                token inputs:wrapS = \"repeat\"\n                token inputs:wrapT = \"repeat\"\n                token inputs:sourceColorSpace = \"raw\"\n                float4 inputs:scale = (2, 2, 2, 1)\n                float4 inputs:bias = (-1, -1, -1, 0)\n                float3 outputs:rgb\n            }}\n"
+                );
+            }
+            if let Some(of) = &m.orm_map {
+                let _ = write!(
+                    s,
+                    "\n            def Shader \"ORM\"\n            {{\n                uniform token info:id = \"UsdUVTexture\"\n                asset inputs:file = @./{of}@\n                float2 inputs:st.connect = <{base}/Primvar.outputs:result>\n                token inputs:wrapS = \"repeat\"\n                token inputs:wrapT = \"repeat\"\n                token inputs:sourceColorSpace = \"raw\"\n                float outputs:r\n                float outputs:g\n                float outputs:b\n            }}\n"
+                );
+            }
+        }
         s.push_str("        }\n\n");
     }
     if bind_classes {
@@ -848,7 +891,7 @@ mod tests {
     use openusd::sdf::{AbstractData, LayerRegistry};
 
     fn mat(name: &str) -> Material {
-        Material { name: name.into(), file: None, kind: MatKind::Opaque, color: [0.25, 0.5, 0.123456], layers: vec![], force: None, emissive: None, coverage: 1.0 }
+        Material { name: name.into(), file: None, kind: MatKind::Opaque, color: [0.25, 0.5, 0.123456], layers: vec![], force: None, emissive: None, coverage: 1.0, normal_map: None, orm_map: None }
     }
 
     /// Direct SdfData must equal what openusd parses from the text, and give identical crate bytes.

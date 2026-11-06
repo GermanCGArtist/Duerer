@@ -243,7 +243,7 @@ mod tests {
     use super::*;
 
     fn mat(cov: f32) -> Material {
-        Material { name: "leaves".into(), file: None, kind: MatKind::Cutout, color: [0.2, 0.6, 0.1], layers: vec![], force: None, emissive: None, coverage: cov }
+        Material { name: "leaves".into(), file: None, kind: MatKind::Cutout, color: [0.2, 0.6, 0.1], layers: vec![], force: None, emissive: None, coverage: cov, normal_map: None, orm_map: None }
     }
 
     fn rotate(q: [f32; 4], v: [f64; 3]) -> [f64; 3] {

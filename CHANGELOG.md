@@ -1,5 +1,20 @@
 # Dürer changelog
 
+## v0.5.0 (2026-11-06)
+
+* Resource-pack PBR (LabPBR `_n` / `_s`): tangent-space normal maps (DirectX → OpenGL), occlusion /
+  roughness / metallic textures and emission, wired into UsdPreviewSurface and the native Cycles network.
+  `--no-pbr`, `--pbr-emission K`. Tested with Vanilla Mashup 1.5; normal orientation verified by rendering.
+  Based on v0.4.2. 60 tests.
+
+## v0.4.3 (2026-11-06)
+
+* Merge of v0.4.1 (viewer cache + viewer draw `--lod-splats`) and v0.4.2 (dropped solids as splats, grown
+  splats). 1024×1024: 1.28 M / 176k / 55k splats at levels 1–3. 59 tests.
+* Viewer: cheaper splats (1-tap shadow, 2.5σ quads, sub-pixel cull). 4096×4096 (busy machine, alternating
+  runs): 32.4 fps with splats vs 46.3 without (1.6 M splats per frame, level 1 has 24 M); whole world not
+  measured (SSD offline).
+
 ## v0.4.2 (2026-11-06)
 
 * Splat LODs also cover solid blocks the coarse mesh drops (thin trunks, poles, pillars, single blocks),

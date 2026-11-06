@@ -1,4 +1,4 @@
-# Dürer v0.4.2 – Notes
+# Dürer v0.5.0 – Notes
 
 (Earlier notes carried over; version additions at the end.)
 
@@ -911,3 +911,33 @@ Based on v0.4.0 (v0.4.1 is the viewer session's splat pass, also based on v0.4.0
 
 Open: baked lighting; glass slightly milky; level 1 has more splats than bulk quads; at level 2/3 thin
 structures become soft puffs (one Gaussian per 4/8-block cell).
+
+## v0.5.0 (2026-11-06): resource-pack PBR (LabPBR), tested with Vanilla Mashup
+
+Based on v0.4.2. Test pack: *Vanilla Mashup 1.5* (Modrinth profiles 1.21.8 and 1.26.1; 25 MB, 12 446 files,
+pack format 65–75, 2 468 `_n` and 3 771 `_s` maps, OptiFine CTM folders). Albedo/models from packs already
+worked (`--resourcepack`); the pack adds models (765k vs 685k full-detail quads in the test area).
+
+**Format detection (measured, not assumed):** `_s` of iron/gold/copper G = 255/238/255 (metal ≥ 230), stone
+R = 86, glass R = 251, leaves B = 172 (subsurface), glowstone A 205–252, sea lantern A 35–250 → LabPBR.
+Normal Y convention: over 405 `_n` textures the green channel correlates with the height map's slope like
+DirectX (median corr(ny, +dh/drow) = −0.39, X +0.37), so Y is flipped for USD/Blender (OpenGL).
+
+**Implementation:** `Materials::load_opt` loads `<base tex>_n` / `_s` (missing = normal, not recorded),
+resized to the albedo, animated strips cropped to frame 0. `labpbr_normal`, `labpbr_orm`, `labpbr_emission`
+(textures.rs, unit-tested) write `<mat>_n.png` / `<mat>_orm.png` / `<mat>_emit.png` (texture scale applied).
+Emission: light blocks keep their strength (light level / 15 × `--light-strength`, small-area boost) with the
+pack's mask; other blocks with pack emission get `--pbr-emission` (default 1). Material fields `normal_map`,
+`orm_map`; UsdPreviewSurface + Cycles network wired (see README).
+
+**Test (`export/v0.5.0_20261106-2013_vanilla-mashup-pbr/`, 256×256 glass towers):** vanilla 0.60 s / Mashup
+0.61 s / Mashup + PBR 0.66 s; 294 normal and 316 specular maps used, 31 emissive materials (12 without PBR).
+verify PASS. Blender 5.3 imports the maps (Principled + Normal Map + Separate Color nodes).
+Normal orientation verified: a quad per texture lit from +U and +V (Cycles), shading divided by a top-lit
+render, correlated with the pack's normals: cobblestone +0.99/+0.99, bricks +0.88/+0.94, stone_bricks
++0.77/+0.87 (a wrong Y convention would give a negative +V value). Polished quartz renders nearly mirror-like
+(smoothness 233 → roughness 0.008): intended by the pack, looks grey under a dim sky.
+
+**Open / flagged:** hdCycles visual check inconclusive (the usdrecord test camera rendered black with and
+without PBR; the network loads without errors). Not used: height/parallax, subsurface, non-metal F0, CTM,
+PBR in the viewer cache. `world_cycles.usda` validation lists `cycles_*` ids as unknown (as always).

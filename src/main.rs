@@ -119,6 +119,15 @@ enum Cmd {
         /// LOD item. Implies --lod. Not combinable with --viewer-cache yet.
         #[arg(long)]
         lod_splats: bool,
+        /// Ignore LabPBR maps (`<texture>_n.png` normal/AO/height, `<texture>_s.png` smoothness/metal/
+        /// emission) in resource packs. By default they become normal + occlusion/roughness/metallic
+        /// textures and emission.
+        #[arg(long)]
+        no_pbr: bool,
+        /// Emission strength for texels a resource pack marks as emissive on blocks that emit no light
+        /// in the game (e.g. redstone ore, amethyst); 0 = off
+        #[arg(long, default_value_t = 1.0)]
+        pbr_emission: f32,
     },
     /// Print world version, dimensions and region extents.
     Info { world: PathBuf },
@@ -151,7 +160,7 @@ fn main() -> Result<()> {
                 println!("client jar:   {}", world::find_client_jar(&v).map(|p| p.display().to_string()).unwrap_or("not found".into()));
             }
         }
-        Cmd::Export { world, out, resourcepacks, region, dimension, threads, client_jar, no_textures, no_cave_cull, open_edges, water_opacity, format, no_greedy, no_biome_tint, biome_blend, tint_step, light_strength, no_emission, lod, lod_center, lod_distances, no_wall_seeds, texture_scale, viewer_cache, cache_only, lod_splats } => {
+        Cmd::Export { world, out, resourcepacks, region, dimension, threads, client_jar, no_textures, no_cave_cull, open_edges, water_opacity, format, no_greedy, no_biome_tint, biome_blend, tint_step, light_strength, no_emission, lod, lod_center, lod_distances, no_wall_seeds, texture_scale, viewer_cache, cache_only, lod_splats, no_pbr, pbr_emission } => {
             let viewer_cache = viewer_cache || cache_only;
             if lod_splats && viewer_cache {
                 bail!("--lod-splats cannot be combined with --viewer-cache/--cache-only yet: the viewer does not render splats, so its coarse levels would lose trees and glass");
@@ -202,6 +211,8 @@ fn main() -> Result<()> {
                 viewer_cache,
                 cache_only,
                 lod_splats,
+                pbr: !no_pbr,
+                pbr_emission: pbr_emission.max(0.0),
             };
             export::run(&opts)?;
         }
