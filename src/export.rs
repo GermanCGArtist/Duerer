@@ -422,6 +422,11 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                     if let (Some(w), Some((my, cs))) = (vw.as_mut(), cells) {
                         w.add_chunk_cells(cx, cz, my, &cs);
                     }
+                    if let (Some(w), Some(l)) = (vw.as_mut(), lods.as_ref()) {
+                        if let Some(s3) = l.2.get(2) {
+                            w.add_chunk_splats(cx, cz, s3);
+                        }
+                    }
                     if let Some(l) = lods {
                         for (i, sp) in l.2.iter().enumerate() {
                             splat_counts[i] += sp.len();
@@ -470,7 +475,18 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                                             (m, [((c.0 - tx * usd::TILE) * 16) as f32, 0.0, ((c.1 - tz * usd::TILE) * 16) as f32])
                                         })
                                         .collect();
-                                    crate::vcache::encode(lv, *tx, *tz, &parts, mats_list)
+                                    // detail splats of levels 1..3 (none at level 0 or without --lod-splats)
+                                    let sparts: Vec<(&crate::splat::Splats, [f32; 3])> = if lv == 0 {
+                                        Vec::new()
+                                    } else {
+                                        idx.iter()
+                                            .filter_map(|&i| {
+                                                let c = &outs[i];
+                                                c.5 .2.get(lv as usize - 1).map(|s| (s, [((c.0 - tx * usd::TILE) * 16) as f32, 0.0, ((c.1 - tz * usd::TILE) * 16) as f32]))
+                                            })
+                                            .collect()
+                                    };
+                                    crate::vcache::encode(lv, *tx, *tz, &parts, &sparts, mats_list)
                                 })
                                 .collect::<Vec<_>>()
                         })

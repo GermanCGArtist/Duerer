@@ -13,12 +13,21 @@
 //!          scale = min(128, 32768 / node size)), u16 material id,
 //!   i8 x4 normal (snorm, w = 0), f32 x2 uv (one texture repeat per block, USD convention v up).
 //!
+//! With `--lod-splats` a blob of levels 1..=MAX_LEVEL is followed by `ns` Gaussian splats of the
+//! detail blocks (manifest row gets a 12th column `ns`; without splats the cache is unchanged).
+//! Splat record (44 bytes): f32 x3 position relative to the node origin (x0, -128, z0), i16 x4
+//! rotation quaternion (w, x, y, z; snorm), f32 x3 standard deviations, u8 x4 unlit albedo rgb +
+//! opacity, u8 x8 facing weights (+x, -x, +y, -y, +z, -z, 0, 0). Levels 1..3 take the splats of
+//! `splat::build`; coarse levels merge the level-3 splats per cell by Gaussian moment matching
+//! (`splat::Moments`).
+//!
 //! Coarse levels re-voxelise the level below: every coarse cell merges 2x2x2 cells (the lod3 cells
 //! of each chunk, then each coarse level) with the same rules as `lod.rs` (volume >= 3/8, half the
 //! side covered = wall, water surface, representative = most common top material of the top layer).
 
 use crate::greedy::{merge_info, Greedy};
 use crate::mesh::MeshBuf;
+use crate::splat::{Moments, Splats};
 use crate::model::{face_corners, Dir};
 use crate::textures::{MatKind, Material};
 use anyhow::{Context, Result};
@@ -200,13 +209,34 @@ pub struct Blob {
     pub raw: usize,
     pub qo: u32,
     pub qt: u32,
+    pub ns: u32,
     pub y0: f32,
     pub y1: f32,
 }
 
+pub const SPLAT_BYTES: usize = 44;
+
+fn push_splat(out: &mut Vec<u8>, s: &Splats, i: usize, p: [f32; 3]) {
+    for c in p {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    for c in s.rot[i] {
+        out.extend_from_slice(&((c.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes());
+    }
+    for c in s.scale[i] {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    let u8c = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let a = s.albedo[i];
+    out.extend_from_slice(&[u8c(a[0]), u8c(a[1]), u8c(a[2]), u8c(s.opacity[i])]);
+    let d = s.dirw[i];
+    out.extend_from_slice(&[u8c(d[0]), u8c(d[1]), u8c(d[2]), u8c(d[3]), u8c(d[4]), u8c(d[5]), 0, 0]);
+}
+
 /// Encode meshes (positions relative to the node origin x0/z0, world y) of one node.
 /// `parts`: meshes with an offset each (chunk meshes inside a tile).
-pub fn encode(level: u32, x: i32, z: i32, parts: &[(&BTreeMap<u32, MeshBuf>, [f32; 3])], mats: &[Material]) -> Option<Blob> {
+/// `splats`: Gaussians with an offset each (same frame as the meshes), appended after the quads.
+pub fn encode(level: u32, x: i32, z: i32, parts: &[(&BTreeMap<u32, MeshBuf>, [f32; 3])], splats: &[(&Splats, [f32; 3])], mats: &[Material]) -> Option<Blob> {
     let s = quant_scale(level);
     let mut opaque = Vec::new();
     let mut trans = Vec::new();
@@ -237,12 +267,25 @@ pub fn encode(level: u32, x: i32, z: i32, parts: &[(&BTreeMap<u32, MeshBuf>, [f3
             }
         }
     }
-    if qo + qt == 0 {
+    let mut ns = 0u32;
+    let mut sb = Vec::new();
+    for (sp, off) in splats {
+        for i in 0..sp.len() {
+            let w = [sp.pos[i][0] + off[0], sp.pos[i][1] + off[1], sp.pos[i][2] + off[2]];
+            let r = 2.0 * sp.scale[i][0];
+            y0 = y0.min(w[1] - r);
+            y1 = y1.max(w[1] + r);
+            push_splat(&mut sb, sp, i, [w[0], w[1] - Y_ORIGIN, w[2]]);
+            ns += 1;
+        }
+    }
+    if qo + qt + ns == 0 {
         return None;
     }
     opaque.extend_from_slice(&trans);
+    opaque.extend_from_slice(&sb);
     let raw = opaque.len();
-    Some(Blob { level, x, z, data: lz4_flex::compress_prepend_size(&opaque), raw, qo, qt, y0, y1 })
+    Some(Blob { level, x, z, data: lz4_flex::compress_prepend_size(&opaque), raw, qo, qt, ns, y0, y1 })
 }
 
 struct Entry {
@@ -253,6 +296,7 @@ struct Entry {
     y1: f32,
     qo: u32,
     qt: u32,
+    ns: u32,
     file: usize,
     off: u64,
     len: usize,
@@ -265,7 +309,11 @@ pub struct Writer {
     entries: Vec<Entry>,
     /// level-4 columns (one per chunk: 16-block cells), keyed by chunk x, z
     cols: HashMap<(i32, i32), Col>,
+    /// level-4 cells (16 blocks) of merged level-3 splats, keyed by chunk x, cell y, chunk z;
+    /// moments relative to the cell's lower corner
+    smom: HashMap<(i32, i32, i32), Vec<Moments>>,
     pub bytes: u64,
+    pub splats: [u64; MAX_LEVEL as usize + 1],
     pub quads: [u64; MAX_LEVEL as usize + 1],
 }
 
@@ -273,7 +321,7 @@ impl Writer {
     pub fn new(out: &Path) -> Result<Self> {
         let dir = out.join("viewer_cache");
         std::fs::create_dir_all(dir.join("tiles"))?;
-        Ok(Writer { dir, files: Vec::new(), entries: Vec::new(), cols: HashMap::new(), bytes: 0, quads: [0; MAX_LEVEL as usize + 1] })
+        Ok(Writer { dir, files: Vec::new(), entries: Vec::new(), cols: HashMap::new(), smom: HashMap::new(), bytes: 0, splats: [0; MAX_LEVEL as usize + 1], quads: [0; MAX_LEVEL as usize + 1] })
     }
 
     /// lod3 cells of a chunk (2x2 columns of 8-block cells from world y `min_y`) -> one 16-block column.
@@ -290,6 +338,18 @@ impl Writer {
         }
     }
 
+    /// Level-3 splats of a chunk (chunk-local) -> moments of its 16-block cells.
+    pub fn add_chunk_splats(&mut self, cx: i32, cz: i32, s: &Splats) {
+        let mut cells: BTreeMap<i32, Vec<Moments>> = BTreeMap::new();
+        for i in 0..s.len() {
+            let cy = (s.pos[i][1] / 16.0).floor() as i32;
+            cells.entry(cy).or_default().push(Moments::of(s, i, [0.0, -(cy * 16) as f64, 0.0]));
+        }
+        for (cy, list) in cells {
+            self.smom.insert((cx, cy, cz), crate::splat::cluster(list, 16.0));
+        }
+    }
+
     fn write_file(&mut self, rel: String, blobs: Vec<Blob>) -> Result<()> {
         if blobs.is_empty() {
             return Ok(());
@@ -301,7 +361,8 @@ impl Writer {
         for b in blobs {
             f.write_all(&b.data)?;
             self.quads[b.level as usize] += (b.qo + b.qt) as u64;
-            self.entries.push(Entry { level: b.level, x: b.x, z: b.z, y0: b.y0, y1: b.y1, qo: b.qo, qt: b.qt, file: fid, off, len: b.data.len(), raw: b.raw });
+            self.splats[b.level as usize] += b.ns as u64;
+            self.entries.push(Entry { level: b.level, x: b.x, z: b.z, y0: b.y0, y1: b.y1, qo: b.qo, qt: b.qt, ns: b.ns, file: fid, off, len: b.data.len(), raw: b.raw });
             off += b.data.len() as u64;
         }
         f.flush()?;
@@ -319,6 +380,7 @@ impl Writer {
     pub fn finish(mut self, mats: &[Material], out: &Path, info: &str) -> Result<serde_json::Value> {
         let t = std::time::Instant::now();
         let mut level_cols: HashMap<(i32, i32), Col> = std::mem::take(&mut self.cols);
+        let mut level_mom: HashMap<(i32, i32, i32), Vec<Moments>> = std::mem::take(&mut self.smom);
         let mut blobs = Vec::new();
         let mut level_stats = Vec::new();
         for level in 4..=MAX_LEVEL {
@@ -337,14 +399,48 @@ impl Writer {
                     })
                     .collect();
                 level_cols = next.into_iter().collect();
+                // splat clusters: 2x2x2 cells -> one (shifted to the parent's corner), re-clustered
+                let mut nm: BTreeMap<(i32, i32, i32), Vec<Moments>> = BTreeMap::new();
+                for (&(x, y, z), ms) in &level_mom {
+                    let d = [(x.rem_euclid(2) * c) as f64, (y.rem_euclid(2) * c) as f64, (z.rem_euclid(2) * c) as f64];
+                    let e = nm.entry((x.div_euclid(2), y.div_euclid(2), z.div_euclid(2))).or_default();
+                    for m in ms {
+                        let mut t = Moments::default();
+                        t.add(m, d);
+                        e.push(t);
+                    }
+                }
+                let cl2 = cell_size(level) as f32;
+                level_mom = nm.into_par_iter().map(|(k, list)| (k, crate::splat::cluster(list, cl2))).collect();
+            }
+            // splats per node (positions relative to the node's x0/z0, world y)
+            let cl = cell_size(level);
+            let mut node_splats: HashMap<(i32, i32), Splats> = HashMap::new();
+            let mut mk: Vec<&(i32, i32, i32)> = level_mom.keys().collect();
+            mk.sort();
+            for k in mk {
+                let &(x, y, z) = k;
+                let (nx, nz) = (x.div_euclid(16), z.div_euclid(16));
+                let sp = node_splats.entry((nx, nz)).or_default();
+                let n0 = sp.len();
+                for m in &level_mom[k] {
+                    m.emit(cl as f32, sp);
+                }
+                for p in &mut sp.pos[n0..] {
+                    p[0] += ((x - nx * 16) * cl) as f32;
+                    p[1] += (y * cl) as f32;
+                    p[2] += ((z - nz * 16) * cl) as f32;
+                }
             }
             // nodes = 16x16 columns
             let mut nodes: Vec<(i32, i32)> = level_cols.keys().map(|&(x, z)| (x.div_euclid(16), z.div_euclid(16))).collect();
+            nodes.extend(node_splats.keys().copied());
             nodes.sort();
             nodes.dedup();
             let cols = &level_cols;
-            let lb: Vec<Blob> = nodes.par_iter().filter_map(|&(nx, nz)| mesh_node(level, nx, nz, cols, mats)).collect();
-            level_stats.push(serde_json::json!({"level": level, "columns": level_cols.len(), "nodes": nodes.len(), "nonempty": lb.len(), "quads": lb.iter().map(|b| (b.qo + b.qt) as u64).sum::<u64>()}));
+            let ns_ref = &node_splats;
+            let lb: Vec<Blob> = nodes.par_iter().filter_map(|&(nx, nz)| mesh_node(level, nx, nz, cols, ns_ref.get(&(nx, nz)), mats)).collect();
+            level_stats.push(serde_json::json!({"level": level, "columns": level_cols.len(), "nodes": nodes.len(), "nonempty": lb.len(), "quads": lb.iter().map(|b| (b.qo + b.qt) as u64).sum::<u64>(), "splats": lb.iter().map(|b| b.ns as u64).sum::<u64>()}));
             blobs.extend(lb);
         }
         self.write_file("coarse.bin".into(), blobs)?;
@@ -370,7 +466,8 @@ impl Writer {
         }
         s.push_str("],\n\"nodes\": [\n");
         for (i, e) in self.entries.iter().enumerate() {
-            s.push_str(&format!("[{},{},{},{},{},{},{},{},{},{},{}]{}\n", e.level, e.x, e.z, e.y0.floor(), e.y1.ceil(), e.qo, e.qt, e.file, e.off, e.len, e.raw, if i + 1 < self.entries.len() { "," } else { "" }));
+            let ns = if e.ns > 0 { format!(",{}", e.ns) } else { String::new() };
+            s.push_str(&format!("[{},{},{},{},{},{},{},{},{},{},{}{ns}]{}\n", e.level, e.x, e.z, e.y0.floor(), e.y1.ceil(), e.qo, e.qt, e.file, e.off, e.len, e.raw, if i + 1 < self.entries.len() { "," } else { "" }));
         }
         s.push_str("]\n}\n");
         std::fs::write(self.dir.join("manifest.json"), &s)?;
@@ -380,6 +477,7 @@ impl Writer {
             "blob_bytes": self.bytes,
             "atlas_bytes": atlas_bytes,
             "quads_per_level": self.quads,
+            "splats_per_level": self.splats,
             "coarse_levels": level_stats,
             "coarse_seconds": coarse_s,
         }))
@@ -387,7 +485,8 @@ impl Writer {
 }
 
 /// Mesh one coarse node (16x16 columns) from the columns of its level.
-fn mesh_node(level: u32, nx: i32, nz: i32, cols: &HashMap<(i32, i32), Col>, mats: &[Material]) -> Option<Blob> {
+fn mesh_node(level: u32, nx: i32, nz: i32, cols: &HashMap<(i32, i32), Col>, splats: Option<&Splats>, mats: &[Material]) -> Option<Blob> {
+    let sp: Vec<(&Splats, [f32; 3])> = splats.map(|s| (s, [0.0f32; 3])).into_iter().collect();
     let c = cell_size(level);
     let (x0, z0) = (nx * 16, nz * 16);
     // 18 x 18 columns incl. margin
@@ -403,7 +502,7 @@ fn mesh_node(level: u32, nx: i32, nz: i32, cols: &HashMap<(i32, i32), Col>, mats
         }
     }
     if ylo == i32::MAX {
-        return None;
+        return encode(level, nx, nz, &[], &sp, mats);
     }
     let ny = (yhi - ylo) / c;
     let below = VCell { class: 1, opaque: true, vis: false, ..AIR_VIS };
@@ -509,7 +608,7 @@ fn mesh_node(level: u32, nx: i32, nz: i32, cols: &HashMap<(i32, i32), Col>, mats
     }
     let size = node_size(level) as f32;
     let _ = size;
-    encode(level, nx, nz, &[(&out, [0.0; 3])], mats)
+    encode(level, nx, nz, &[(&out, [0.0; 3])], &sp, mats)
 }
 
 const TILE: u32 = 16;
@@ -651,7 +750,7 @@ mod tests {
                 cols.insert((x, z), Col { y0: 0, cells: vec![solid(1), solid(1), solid(2)] });
             }
         }
-        let b = mesh_node(4, 0, 0, &cols, &mats).expect("geometry");
+        let b = mesh_node(4, 0, 0, &cols, None, &mats).expect("geometry");
         assert_eq!((b.y0, b.y1), (0.0, 48.0));
         let raw = lz4_flex::decompress_size_prepended(&b.data).unwrap();
         assert_eq!(raw.len(), (b.qo as usize) * 4 * 20);

@@ -886,3 +886,57 @@ reference.
 * `--lod-splats` is refused together with `--viewer-cache` until the viewer has a splat pass.
 * Storm (usdview) converts particle fields to points; not checked visually. hdCycles in usdview has no splats.
 * The overview (merged lod3 per tile) is still mesh-only.
+
+## v0.4.1 additions (2026-11-06): splats in the viewer cache and viewer
+
+Made in the viewer session from v0.4.0 (requested by the main session); v0.4.2 (main session) changed
+`splat::build` in parallel, so `src/splat.rs` / `src/vcache.rs` / `src/export.rs` here must be merged into v0.4.x.
+
+**Cache** (`--lod-splats` with `--viewer-cache`/`--cache-only`, the refusal in main.rs is lifted):
+* blobs of levels 1..8 carry `ns` splats after their quads (44 bytes: f32x3 position, snorm16x4 quaternion,
+  f32x3 sd, u8x4 albedo+opacity, u8x8 facing weights); manifest rows get a 12th column `ns` only when > 0.
+  Without `--lod-splats` the cache has the same nodes, quad counts and 11 columns as v0.4.0 (checked on a
+  512×512 area; material order differs between runs in v0.4.0 already).
+* `Splats` gained `albedo` (unlit) and `dirw` (area share facing ±x/±y/±z, from the quad normals) next to the
+  baked `color` (USD unchanged).
+* coarse levels: `splat::Moments` (weight = covered area = opacity·2π·s0·s1, first/second moments relative to
+  the cell corner, shifted exactly when cells merge); `splat::cluster` keeps up to 8 Gaussians per cell and
+  merges only while the merged opacity stays ≥ 0.3. First version merged everything per cell: 256-block cells
+  gave Gaussians ~70 blocks wide with the 0.02 opacity floor, i.e. faint veils (fixed before measuring).
+* 512×512 test: splats per level 1–8 = 309k / 34k / 12k / 5.2k / 2.7k / 0.9k / 148 / 54; cache 91 MB vs 88 MB.
+  1024×1024: 1.03 M / 118k / 43k / 19k / 9.6k / 3.1k / 563 / 178 splats; 301 MB vs 291 MB; export 7.9 s vs 6.9 s.
+
+**Viewer:** splat pipeline in the OIT pass (EWA: Σ2 = J Σ3 Jᵀ with the Jacobian of the projection at the
+centre + 0.3 px², 4-vertex strip over 3σ, Gaussian falloff in the fragment), lit per splat in the vertex
+shader (sun from the facing weights × shadow map at the centre, ambient per direction, fog), cross-fade
+dither like the meshes; splats are alpha-tested (≥ 0.35) into the shadow maps.
+
+**Bugs found on the way (also in v0.3.1):**
+* far shadow cascades were only redrawn when the camera moved; drawn at startup while the coarsest tiles were
+  still fading out, they kept that shadow (a 256-block cube over the glass tower darkened the whole area until
+  the camera moved). Now a far cascade is redrawn once the view's transitions inside it have settled.
+* scripted runs (`--screenshot`, `--bench`) took keyboard/mouse input (typing elsewhere moved the camera or the
+  sun); they now ignore input.
+
+**Check (screenshots in `export/v0.4.1_20261106-1949_glass-512-*-cache/`):** far view (`far.png`) with and without
+splats nearly identical; forced coarse levels (`mid_px40.png`, `--px 40`): with splats the glass tower stays a
+banded see-through tower and the glass walkways stay glass, trees keep their canopies; without splats the
+tower becomes white blocks. Splats line up with the meshes.
+
+**Bench (1024×1024 around the glass towers, `export/v0.4.1_20261106-2002_1024-*-cache/`, 3200×1800):** the
+machine was busy (load 8–13, a Chrome GPU process, storage management on a 99 % full disk), so absolute
+numbers are low and noisy; second run each:
+
+| cache | low | high | turn | horizon | all | splats drawn per frame |
+|---|---|---|---|---|---|---|
+| without splats | 51.6 | 56.0 | 46.0 | 87.5 | 59.8 fps | 0 |
+| with splats | 56.0 | 63.3 | 52.2 | 87.2 | 64.2 fps | 0.03–0.09 M |
+
+Splats cost nothing measurable here (bulk meshes have ~10 % fewer quads). **Not done:** 4096 and whole-world
+benchmarks: the external SSD (`/Volumes/T7_01`) was not mounted and the internal disk has 13 GB free (the
+4096 cache with splats needs ~5 GB plus the comparison cache) – rerun with the SSD on a quiet machine:
+`bin/duerer export ../../exampleworld/bestes_proejct_02 --region=-2304,-2176,1791,1919 --cache-only --lod-splats --out <run>/stage`,
+then `bin/viewer <run>/stage --bench all`.
+
+Debug switches: `DV_NO_SPLATS=1`, `DV_NO_SPLAT_SHADOW=1`, `DV_DEBUG=1` (fade and shadow-cascade counts).
+Open: splats are sorted only by OIT weights (no per-node sort); splat lighting is per splat (flat), no SSAO.

@@ -153,9 +153,6 @@ fn main() -> Result<()> {
         }
         Cmd::Export { world, out, resourcepacks, region, dimension, threads, client_jar, no_textures, no_cave_cull, open_edges, water_opacity, format, no_greedy, no_biome_tint, biome_blend, tint_step, light_strength, no_emission, lod, lod_center, lod_distances, no_wall_seeds, texture_scale, viewer_cache, cache_only, lod_splats } => {
             let viewer_cache = viewer_cache || cache_only;
-            if lod_splats && viewer_cache {
-                bail!("--lod-splats cannot be combined with --viewer-cache/--cache-only yet: the viewer does not render splats, so its coarse levels would lose trees and glass");
-            }
             let lod = lod || viewer_cache || lod_splats;
             if let Some(n) = threads {
                 rayon::ThreadPoolBuilder::new().num_threads(n).build_global()?;

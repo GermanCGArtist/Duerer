@@ -13,6 +13,7 @@ use wgpu::util::DeviceExt;
 use winit::window::Window;
 
 pub const VERTEX_BYTES: u64 = 20;
+pub const SPLAT_BYTES: u64 = 44;
 pub const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 pub const ALBEDO: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -178,6 +179,8 @@ pub struct Gpu {
     pub opaque: wgpu::RenderPipeline,
     pub trans: wgpu::RenderPipeline,
     pub shadow: wgpu::RenderPipeline,
+    pub splat: wgpu::RenderPipeline,
+    pub splat_shadow: wgpu::RenderPipeline,
     pub overlay: wgpu::RenderPipeline,
     pub bind: wgpu::BindGroup,
     pub bind_shadow: wgpu::BindGroup,
@@ -309,8 +312,8 @@ impl Gpu {
         let bgl1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[
-                entry(20, wgpu::ShaderStages::FRAGMENT, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
-                entry(21, wgpu::ShaderStages::FRAGMENT, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)),
+                entry(20, wgpu::ShaderStages::VERTEX_FRAGMENT, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
+                entry(21, wgpu::ShaderStages::VERTEX_FRAGMENT, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)),
             ],
         });
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -395,6 +398,37 @@ impl Gpu {
             multiview: None,
             cache: None,
         });
+        // splats: one instance per splat, 4-vertex strip
+        let sattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm16x4, 2 => Float32x3, 3 => Unorm8x4, 4 => Unorm8x4, 5 => Unorm8x4];
+        let slayout = wgpu::VertexBufferLayout { array_stride: SPLAT_BYTES, step_mode: wgpu::VertexStepMode::Instance, attributes: &sattrs };
+        let strip = wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() };
+        let splat = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("splat"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_splat", buffers: &[slayout.clone()], compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_splat",
+                targets: &[hdr_t(Some(wgpu::BlendState { color: add, alpha: add })), Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R16Float, blend: Some(wgpu::BlendState { color: reveal_blend, alpha: reveal_blend }), write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            primitive: strip,
+            depth_stencil: rev_depth(false),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let splat_shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("splat shadow"),
+            layout: Some(&layout_shadow),
+            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_splat_shadow", buffers: &[slayout], compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: "fs_splat_shadow", targets: &[], compilation_options: Default::default() }),
+            primitive: strip,
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::Less, stencil: Default::default(), bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 } }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
         let olayout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[], push_constant_ranges: &[] });
         let oattrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4];
         let overlay = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -426,7 +460,7 @@ impl Gpu {
         let timer = Timer::new(&device, &queue, ts);
         println!("GPU timestamps: {ts}");
         let t = Targets::new(&device, &post, &globals, config.width, config.height);
-        Ok(Gpu { window, surface, device: Arc::new(device), queue, config, opaque, trans, shadow, overlay, bind, bind_shadow, globals, index, overlay_buf, shadow_layers, pages: atlas.pages, copy_src, timer, post, t })
+        Ok(Gpu { window, surface, device: Arc::new(device), queue, config, opaque, trans, shadow, splat, splat_shadow, overlay, bind, bind_shadow, globals, index, overlay_buf, shadow_layers, pages: atlas.pages, copy_src, timer, post, t })
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {

@@ -1,5 +1,16 @@
 # Dürer changelog
 
+## v0.4.1 (2026-11-06)
+
+* Viewer cache + viewer draw the `--lod-splats` detail: `--lod-splats` now works with `--viewer-cache` /
+  `--cache-only`. Splats per tile for levels 1–3, merged by moment matching (clustered, ≤ 8 per cell) for
+  levels 4–8; stored unlit (albedo + facing weights) and lit by the viewer's sun, shadows and fog; EWA ellipses
+  in the OIT pass, cross-faded, casting shadows. Without `--lod-splats` the cache is unchanged.
+* Fix (viewer, also in v0.3.1): far shadow cascades kept a stale shadow from startup until the camera moved.
+  Scripted runs ignore keyboard/mouse.
+* 1024×1024 (busy machine): 64.2 fps with splats vs 59.8 without; 4096 / whole world not measured (SSD offline).
+  58 tests. Based on v0.4.0; splat.rs/vcache.rs need merging with v0.4.2.
+
 ## v0.4.0 (2026-11-06)
 
 * `--lod-splats`: hybrid LODs. Coarse levels re-voxelise only the bulk; leaves, plants, glass, panes, fences,

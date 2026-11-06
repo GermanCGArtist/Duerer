@@ -1,4 +1,4 @@
-# Dürer v0.4.0
+# Dürer v0.4.1
 
 Fast, multithreaded CLI that exports Minecraft Java worlds (1.18+, tested with 26.1.2 /
 DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) for Blender (Cycles).
@@ -10,7 +10,7 @@ Since v0.2.0 it also writes a GPU-ready cache for **`viewer`**, a real-time rast
 Requires Rust ≥ 1.96 (openusd's MSRV; tested with cargo 1.99.1).
 
 ```bash
-cd Versions/v0.4.0
+cd Versions/v0.4.1
 cargo build --release         # workspace: duerer (exporter) + viewer
 cp target/release/duerer target/release/viewer bin/
 cargo test --release -p duerer   # 56 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
@@ -127,8 +127,8 @@ Coarse re-voxelisation turns trees into leaf cubes and one-block glass walls int
 Full detail (level 0) stays exact meshes. The splats switch with their level, so the usdview plugin, the
 static selection and `lod_select.py` work unchanged. **Blender 5.3** imports DetailSplats as Gaussian-splat
 point clouds and renders them in EEVEE and Cycles; `tools/lod_level_flat.py <world.usda> <level> <out.usdc>`
-writes a flattened stage with one level visible everywhere for that. Not combinable with `--viewer-cache`
-yet (the real-time viewer does not draw splats). Test area 256×256 (glass towers, trees): level 1/2/3 =
+writes a flattened stage with one level visible everywhere for that. Since v0.4.1 also with
+`--viewer-cache` / `--cache-only`: the viewer draws the splats (see Viewer). Test area 256×256 (glass towers, trees): level 1/2/3 =
 94k/23k/4.9k bulk quads + 119k/13k/4.4k splats (mesh-only levels: 111k/27k/6.4k quads).
 
 ## Output
@@ -166,7 +166,7 @@ instead of all arcs on `/World` makes loading chunks ~50× faster.
 ## Viewer
 
 ```bash
-cd Versions/v0.4.0
+cd Versions/v0.4.1
 duerer export <world> --out <out> --cache-only [--region=…]      # or --viewer-cache next to the USD export
 cargo run --release -p viewer -- <out>                            # <out> or <out>/viewer_cache
 ```
@@ -225,6 +225,15 @@ Frame (since v0.3.0, `viewer/src/render.rs`, shaders `common.wgsl` / `shader.wgs
 6. **Bloom** (6-level down/up chain) and **ACES tone mapping** with dithering.
 7. **LOD cross-fade:** when a level replaces another, both are drawn for 0.35 s with complementary dither
    masks, so every pixel shows exactly one of them and the switch blends instead of popping.
+8. **Gaussian splats** (caches built with `--lod-splats`): the detail blocks of levels 1–8 are splats
+   instead of re-voxelised cubes. Levels 1–3 store `splat::build`'s Gaussians per tile; levels 4–8 merge the
+   level-3 Gaussians per coarse cell by moment matching (mean, covariance, opacity = covered area) and keep
+   up to 8 per cell, merging only while the result stays opaque (scattered trees stay separate). The cache
+   stores unlit albedo + the share of the area facing each axis direction, so the viewer lights splats like
+   the meshes (sun × shadow map + sky/ground ambient + fog, sun direction adjustable). Drawn as EWA ellipses
+   (3D covariance projected with the Jacobian of the projection, 3σ quads) in the OIT pass, depth-tested
+   against the opaque pass, cross-faded with their level, and alpha-tested into the shadow maps so distant
+   trees keep their shadows. Without `--lod-splats` the cache is unchanged.
 
 ## Tools
 
