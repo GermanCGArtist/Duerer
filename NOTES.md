@@ -1,4 +1,4 @@
-# Dürer v0.4.0 – Notes
+# Dürer v0.4.2 – Notes
 
 (Earlier notes carried over; version additions at the end.)
 
@@ -886,3 +886,28 @@ reference.
 * `--lod-splats` is refused together with `--viewer-cache` until the viewer has a splat pass.
 * Storm (usdview) converts particle fields to points; not checked visually. hdCycles in usdview has no splats.
 * The overview (merged lod3 per tile) is still mesh-only.
+
+## v0.4.2 (2026-11-06): trunks and other dropped solids as splats, larger splats
+
+Based on v0.4.0 (v0.4.1 is the viewer session's splat pass, also based on v0.4.0; merge both later).
+
+* **Dropped solids:** the coarse classifier drops a cell when its solid blocks fill < 3/8 of it and do not
+  cover half of a side (wall rule) – thin trunks, poles, pillars, lamp posts, single blocks vanished at
+  coarse levels (or, when the wall rule kept them, became 2–8-block-wide columns). `Coarse::dropped` marks
+  such cells, `lod::mesh_chunk_lod_dropped` returns their origins, and `mesh_chunk_detail` now also returns
+  the visible full-detail quads of non-detail blocks with block positions (`mesh::SolidQuads`). Per level,
+  the splat input = detail quads + solid quads in dropped cells. Geometry rule instead of block names: log
+  walls of buildings still fill their cells and stay mesh; nothing is both mesh and splat.
+* **Larger splats:** a Gaussian with the moment-matched standard deviation looks smaller than the face patch
+  it stands for (it fades out), so canopies looked blotchy. The two largest axes are now enlarged
+  (`GROW_FLAT` 1.5 for flat splats with thin axis < 0.35 x middle, `GROW_VOLUME` 1.2 otherwise) and the
+  opacity is computed after that, so the integrated coverage stays equal to the covered area (unit test).
+* Test area (`export/v0.4.2_20261106-2002_glass-tower-splats/`): splats per level 136k / 18.4k / 5.6k
+  (v0.4.0: 119k / 13.4k / 4.4k; the difference is dropped solids), same bulk quads, 57.2 MB, export 1.85 s
+  (v0.4.0: 0.9 s; the per-level quad selection clones the detail list – fine for now), verify PASS.
+  Blender 5.3 EEVEE (`compare.png`, `compare_trees.png`): closed canopies at level 2, thin white columns
+  that v0.4.0 turned into cubes appear as splats, level 1 is close to full detail.
+* 57 tests (new: `thin_trunk_cells_are_reported_as_dropped`).
+
+Open: baked lighting; glass slightly milky; level 1 has more splats than bulk quads; at level 2/3 thin
+structures become soft puffs (one Gaussian per 4/8-block cell).

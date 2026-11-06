@@ -347,8 +347,13 @@ pub fn mesh_chunk(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Option<C
     mesh_chunk_detail(tile, baked, cx, cz, clip, cave_cull, closed, greedy, tints, extras, None).0
 }
 
+/// Visible full-detail quads of non-detail blocks with their world block position (splat LODs use
+/// the ones inside cells the coarse mesh drops).
+pub type SolidQuads = Vec<([i32; 3], crate::splat::DetailQuad)>;
+
 /// `mesh_chunk`, additionally returning every visible full-detail quad of the block states marked in
-/// `detail` (chunk-local positions, resolved materials, before greedy merging) for splat LODs.
+/// `detail` (chunk-local positions, resolved materials, before greedy merging) and, when `detail` is
+/// given, those of all other blocks with their world position (`SolidQuads`), for splat LODs.
 #[allow(clippy::too_many_arguments)]
 pub fn mesh_chunk_detail(
     tile: &Tile,
@@ -362,9 +367,10 @@ pub fn mesh_chunk_detail(
     tints: Option<&TintCtx>,
     extras: &[Placed],
     detail: Option<&[bool]>,
-) -> (BTreeMap<u32, MeshBuf>, Vec<crate::splat::DetailQuad>) {
+) -> (BTreeMap<u32, MeshBuf>, Vec<crate::splat::DetailQuad>, SolidQuads) {
     let mut out: BTreeMap<u32, MeshBuf> = BTreeMap::new();
     let mut dq: Vec<crate::splat::DetailQuad> = Vec::new();
+    let mut sq: SolidQuads = Vec::new();
     let mut gm = crate::greedy::Greedy::default();
     let cell = |x: i32, y: i32, z: i32| -> Cell {
         if closed {
@@ -457,9 +463,14 @@ pub fn mesh_chunk_detail(
                             }
                         }
                     }
-                    if is_detail {
+                    if detail.is_some() {
                         let pos = q.pos.map(|p| [p[0] + ox, p[1] + oy, p[2] + oz]);
-                        dq.push(crate::splat::DetailQuad { pos, mat: resolve(q.tint, q.mat) });
+                        let d = crate::splat::DetailQuad { pos, mat: resolve(q.tint, q.mat) };
+                        if is_detail {
+                            dq.push(d);
+                        } else {
+                            sq.push(([wx, wy, wz], d));
+                        }
                     }
                     if greedy {
                         if let Some(mi) = q.merge {
@@ -549,7 +560,7 @@ pub fn mesh_chunk_detail(
         }
     }
     gm.flush(&mut out);
-    (out, dq)
+    (out, dq, sq)
 }
 
 #[cfg(test)]

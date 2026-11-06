@@ -15,7 +15,10 @@
 //! * colour = coverage-weighted average texel colour of the materials (biome tint is baked into the
 //!   textures), with the sun baked in: splats carry radiance and are not shaded by renderers;
 //! * opacity = Σ A·coverage / (2π s₁ s₂), i.e. the Gaussian's integrated alpha matches the covered
-//!   area, clamped to [0.02, 0.99].
+//!   area, clamped to [0.02, 0.99]; the two largest axes are enlarged first (1.5× flat, 1.2× volumetric,
+//!   v0.4.2) so neighbouring splats overlap instead of leaving holes.
+//! * v0.4.2: solid blocks in cells the coarse mesh drops (thin trunks, poles, single blocks) are
+//!   splatted too (`lod::mesh_chunk_lod_dropped`, `mesh::SolidQuads`).
 
 use crate::model::{Baked, Fluid};
 use crate::textures::{MatKind, Material, Materials};
@@ -49,6 +52,10 @@ impl Splats {
         self.pos.is_empty()
     }
 }
+
+/// Enlargement of flat / volumetric splats against their moment-matched extent (v0.4.2).
+pub const GROW_FLAT: f64 = 1.5;
+pub const GROW_VOLUME: f64 = 1.2;
 
 /// Ambient + diffuse weights of the baked sun light.
 const AMBIENT: f32 = 0.45;
@@ -214,6 +221,11 @@ pub fn build(quads: &[DetailQuad], mats: &[Material], cell: f32, sun: [f32; 3]) 
         let s0 = w[idx[0]].max(0.0).sqrt().max(0.08);
         let s1 = w[idx[1]].max(0.0).sqrt().max(0.08);
         let s2 = w[idx[2]].max(0.0).sqrt().max(min_thick);
+        // A Gaussian with the patch's standard deviation looks smaller than the patch (it fades
+        // out), so neighbouring splats leave holes. Enlarge flat splats 1.5x and volumetric ones
+        // 1.2x in their two largest axes; the opacity below keeps the integrated coverage.
+        let k = if s2 < 0.35 * s1 { GROW_FLAT } else { GROW_VOLUME };
+        let (s0, s1) = (s0 * k, s1 * k);
         let opacity = (g.ac / (2.0 * std::f64::consts::PI * s0 * s1)).clamp(0.02, 0.99);
         let lit = AMBIENT as f64 + DIFFUSE as f64 * (g.lit / g.a);
         let color = g.col.map(|x| ((x / g.ac) * lit).clamp(0.0, 1.0) as f32);
@@ -253,13 +265,15 @@ mod tests {
         assert_eq!(s.len(), 1);
         let p = s.pos[0];
         assert!((p[0] - 1.0).abs() < 1e-5 && (p[1] - 1.0).abs() < 1e-5 && (p[2] - 1.0).abs() < 1e-5);
-        let sd = 2.0 / 12f32.sqrt();
+        let sd = 2.0 / 12f32.sqrt() * GROW_FLAT as f32;
         assert!((s.scale[0][0] - sd).abs() < 1e-4 && (s.scale[0][1] - sd).abs() < 1e-4, "{:?}", s.scale[0]);
         assert!(s.scale[0][2] <= 0.06 + 1e-6);
         // thin local z axis maps to world y
         let n = rotate(s.rot[0], [0.0, 0.0, 1.0]);
         assert!(n[1].abs() > 0.999, "{n:?}");
-        assert!(s.opacity[0] > 0.9);
+        // integrated coverage = covered area: o * 2 pi s0 s1 = 4
+        let o = s.opacity[0] as f64 * 2.0 * std::f64::consts::PI * (s.scale[0][0] * s.scale[0][1]) as f64;
+        assert!((o - 4.0).abs() < 1e-3, "{o}");
         // lit from straight above: colour = albedo * (ambient + diffuse), clamped
         assert!((s.color[0][1] - (0.6f32 * (AMBIENT + DIFFUSE)).min(1.0)).abs() < 1e-5);
     }

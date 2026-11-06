@@ -364,23 +364,26 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
             .par_iter()
             .zip(placed.par_iter())
             .map(|(c, extras)| {
-                let (meshes, dquads) = crate::mesh::mesh_chunk_detail(&tile, &baked, c.cx, c.cz, clip, cave, closed, greedy, tints, extras, detail.as_deref());
+                let (meshes, dquads, squads) = crate::mesh::mesh_chunk_detail(&tile, &baked, c.cx, c.cz, clip, cave, closed, greedy, tints, extras, detail.as_deref());
                 let sort = |ms| sorted_meshes(ms, mats_list);
                 let sorted = sort(&meshes);
                 if sorted.is_empty() {
                     return Ok(None);
                 }
                 let mut cells = None;
+                // per coarse level: origins of the cells whose solid blocks the coarse mesh drops
+                let mut dropped: Vec<Vec<[i32; 3]>> = Vec::new();
                 let lods: Vec<BTreeMap<u32, crate::mesh::MeshBuf>> = if lm.is_empty() {
                     Vec::new()
                 } else {
                     crate::lod::FACTORS
                         .iter()
                         .map(|&f| {
-                            let (m, c8) = crate::lod::mesh_chunk_lod_cells(&tile, &baked, lod_ctx.as_ref().unwrap(), c.cx, c.cz, f, clip, cave, closed, tints, want_cells && f == 8);
+                            let (m, c8, dr) = crate::lod::mesh_chunk_lod_dropped(&tile, &baked, lod_ctx.as_ref().unwrap(), c.cx, c.cz, f, clip, cave, closed, tints, want_cells && f == 8);
                             if c8.is_some() {
                                 cells = c8;
                             }
+                            dropped.push(dr);
                             m
                         })
                         .collect()
@@ -403,7 +406,22 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                 if o.lod {
                     // LOD exports write one layer per tile after all chunks are meshed
                     drop(sorted);
-                    let splats: Vec<crate::splat::Splats> = if detail.is_some() { crate::lod::FACTORS.iter().map(|&f| crate::splat::build(&dquads, mats_list, f as f32, sun)).collect() } else { Vec::new() };
+                    // splats per coarse level: detail quads + the quads of solid blocks in dropped cells
+                    // (thin trunks, poles, single blocks the re-voxeliser loses)
+                    let splats: Vec<crate::splat::Splats> = if detail.is_some() {
+                        crate::lod::FACTORS
+                            .iter()
+                            .zip(&dropped)
+                            .map(|(&f, dr)| {
+                                let set: std::collections::HashSet<[i32; 3]> = dr.iter().copied().collect();
+                                let mut q = dquads.clone();
+                                q.extend(squads.iter().filter(|(b, _)| set.contains(&b.map(|v| v.div_euclid(f) * f))).map(|(_, d)| *d));
+                                crate::splat::build(&q, mats_list, f as f32, sun)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     return Ok(Some((c.cx, c.cz, quads, 0, lo, hi, lq, sel, Some((meshes, lods, splats)), cells)));
                 }
                 let path = out_dir.join("chunks").join(format!("c.{}.{}.{}", c.cx, c.cz, fmt.ext()));

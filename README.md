@@ -1,4 +1,4 @@
-# Dürer v0.4.0
+# Dürer v0.4.2
 
 Fast, multithreaded CLI that exports Minecraft Java worlds (1.18+, tested with 26.1.2 /
 DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) for Blender (Cycles).
@@ -10,10 +10,10 @@ Since v0.2.0 it also writes a GPU-ready cache for **`viewer`**, a real-time rast
 Requires Rust ≥ 1.96 (openusd's MSRV; tested with cargo 1.99.1).
 
 ```bash
-cd Versions/v0.4.0
+cd Versions/v0.4.2
 cargo build --release         # workspace: duerer (exporter) + viewer
 cp target/release/duerer target/release/viewer bin/
-cargo test --release -p duerer   # 56 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
+cargo test --release -p duerer   # 57 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
 ```
 
 `bin/duerer` and `bin/viewer` are the built binaries of this version (macOS arm64). You can delete `target/` to
@@ -123,13 +123,17 @@ Coarse re-voxelisation turns trees into leaf cubes and one-block glass walls int
   material. Quads are merged per cell of the level (2/4/8 blocks; per facing direction at 2) by
   area-weighted moment matching; colour = average texel colour × alpha coverage with the sun of
   `lights.usda` baked in (splats are not lit by renderers), opacity = covered area.
+* **since v0.4.2** also the solid blocks the coarse mesh would drop (cells below the fill/wall thresholds:
+  thin tree trunks, poles, pillars, single blocks), and splats are enlarged (1.5× flat, 1.2× volumetric,
+  opacity lowered to keep the coverage) so neighbours overlap instead of leaving holes.
 
 Full detail (level 0) stays exact meshes. The splats switch with their level, so the usdview plugin, the
 static selection and `lod_select.py` work unchanged. **Blender 5.3** imports DetailSplats as Gaussian-splat
 point clouds and renders them in EEVEE and Cycles; `tools/lod_level_flat.py <world.usda> <level> <out.usdc>`
 writes a flattened stage with one level visible everywhere for that. Not combinable with `--viewer-cache`
-yet (the real-time viewer does not draw splats). Test area 256×256 (glass towers, trees): level 1/2/3 =
-94k/23k/4.9k bulk quads + 119k/13k/4.4k splats (mesh-only levels: 111k/27k/6.4k quads).
+yet in this version (the viewer session adds a splat pass in v0.4.1, based on v0.4.0). Test area 256×256
+(glass towers, trees): level 1/2/3 = 94k/23k/4.9k bulk quads + 136k/18k/5.6k splats (mesh-only levels:
+111k/27k/6.4k quads).
 
 ## Output
 
@@ -166,7 +170,7 @@ instead of all arcs on `/World` makes loading chunks ~50× faster.
 ## Viewer
 
 ```bash
-cd Versions/v0.4.0
+cd Versions/v0.4.2
 duerer export <world> --out <out> --cache-only [--region=…]      # or --viewer-cache next to the USD export
 cargo run --release -p viewer -- <out>                            # <out> or <out>/viewer_cache
 ```

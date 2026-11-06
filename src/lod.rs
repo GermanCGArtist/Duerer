@@ -66,9 +66,12 @@ struct Coarse {
     /// Fluid cells: world y of the real water surface (top fluid block + 14/16, or the cell top
     /// when the water continues above), so LOD water lines up with full-detail water.
     fluid_top: f32,
+    /// Air cell that contains solid blocks below the fill/wall thresholds (thin trunks, poles,
+    /// single blocks): the coarse mesh loses them, splat LODs turn them into Gaussians.
+    dropped: bool,
 }
 
-const AIR_CELL: Coarse = Coarse { class: Class::Air, rep: AIR, at: [0; 3], opaque: false, vis: true, fluid_top: 0.0 };
+const AIR_CELL: Coarse = Coarse { class: Class::Air, rep: AIR, at: [0; 3], opaque: false, vis: true, fluid_top: 0.0, dropped: false };
 
 /// Tall blocks without a full side that still form walls: glass panes, iron bars, fences, walls.
 /// (Plants have no cullface; carpets, rails and plates are flat.)
@@ -246,10 +249,10 @@ fn classify(tile: &Tile, ctx: &LodCtx, x0: i32, y0: i32, z0: i32, f: i32, clip: 
     if water || (volume && solid == 0) {
         let continues = top_fluid == y0 + f - 1 && matches!(tile.cell(x0, y0 + f, z0), Cell::Block(s, _) if ctx.kind[s as usize] == 1);
         let fluid_top = if continues { (y0 + f) as f32 } else { top_fluid as f32 + crate::mesh::FLUID_TOP };
-        return Coarse { class: Class::Fluid, rep: fluid_rep, at: [x0, y0, z0], opaque: false, vis, fluid_top };
+        return Coarse { class: Class::Fluid, rep: fluid_rep, at: [x0, y0, z0], opaque: false, vis, fluid_top, dropped: false };
     }
     if !(volume || wall) || nt == 0 {
-        return Coarse { vis, ..AIR_CELL };
+        return Coarse { vis, dropped: solid > 0, ..AIR_CELL };
     }
     // most common state of the top layer; ties -> smallest key rank; position = first in scan order
     let top = &top[..nt];
@@ -264,7 +267,7 @@ fn classify(tile: &Tile, ctx: &LodCtx, x0: i32, y0: i32, z0: i32, f: i32, clip: 
         }
     }
     let rep = best.0;
-    Coarse { class: Class::Solid, rep, at: best.1, opaque: ctx.rep_opaque[rep as usize], vis, fluid_top: 0.0 }
+    Coarse { class: Class::Solid, rep, at: best.1, opaque: ctx.rep_opaque[rep as usize], vis, fluid_top: 0.0, dropped: false }
 }
 
 /// Unit face in block-local coordinates with the game's default UVs (one texture tile).
@@ -286,6 +289,14 @@ pub fn mesh_chunk_lod(tile: &Tile, baked: &[Baked], ctx: &LodCtx, cx: i32, cz: i
 /// the base of the coarser hierarchy). Cells: (world y of cell 0, cells indexed (y * n + z) * n + x).
 #[allow(clippy::too_many_arguments)]
 pub fn mesh_chunk_lod_cells(tile: &Tile, baked: &[Baked], ctx: &LodCtx, cx: i32, cz: i32, f: i32, clip: Option<Clip>, cave_cull: bool, closed: bool, tints: Option<&TintCtx>, want_cells: bool) -> (BTreeMap<u32, MeshBuf>, Option<(i32, Vec<crate::vcache::VCell>)>) {
+    let (m, c, _) = mesh_chunk_lod_dropped(tile, baked, ctx, cx, cz, f, clip, cave_cull, closed, tints, want_cells);
+    (m, c)
+}
+
+/// Like `mesh_chunk_lod_cells`, also returning the world origins of the chunk's *dropped* cells:
+/// air cells that contain solid blocks the coarse mesh loses (see `Coarse::dropped`).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn mesh_chunk_lod_dropped(tile: &Tile, baked: &[Baked], ctx: &LodCtx, cx: i32, cz: i32, f: i32, clip: Option<Clip>, cave_cull: bool, closed: bool, tints: Option<&TintCtx>, want_cells: bool) -> (BTreeMap<u32, MeshBuf>, Option<(i32, Vec<crate::vcache::VCell>)>, Vec<[i32; 3]>) {
     let n = 16 / f;
     let ny = (tile.height as i32 + f - 1) / f;
     // coarse grid with a one-cell margin for neighbour lookups
@@ -500,7 +511,17 @@ pub fn mesh_chunk_lod_cells(tile: &Tile, baked: &[Baked], ctx: &LodCtx, cx: i32,
         }
     }
     out.retain(|_, m| m.quads > 0);
-    (out, cells)
+    let mut dropped = Vec::new();
+    for y in 1..gy - 1 {
+        for z in 1..gz - 1 {
+            for x in 1..gx - 1 {
+                if grid[gi(x, y, z)].dropped {
+                    dropped.push([cx * 16 + (x - 1) * f, tile.min_y + (y - 1) * f, cz * 16 + (z - 1) * f]);
+                }
+            }
+        }
+    }
+    (out, cells, dropped)
 }
 
 #[cfg(test)]
@@ -605,6 +626,35 @@ mod tests {
         let out = mesh_chunk_lod(&t, &baked, &LodCtx::new(&t, &baked, &m, &lm, &(0..baked.len()).map(|i| i.to_string()).collect::<Vec<_>>()), 0, 0, 8, Some(clip), false, true, None);
         let (lo, hi) = out[&1].extent();
         assert_eq!((lo[0], hi[0], lo[2], hi[2]), (0.0, 5.0, 0.0, 16.0));
+    }
+
+    /// A lone 1x1 trunk (8 high) is lost by the coarse mesh at f = 4 and reported as dropped cells
+    /// (the splat LODs turn it into Gaussians); a full 4x4x4 block of stone is not dropped.
+    #[test]
+    fn thin_trunk_cells_are_reported_as_dropped() {
+        let baked = vec![air(), cube(true, 1)];
+        let m = mats();
+        let lm: Vec<Option<LodMats>> = baked.iter().map(lod_mats).collect();
+        let mut t = Tile::new(0, 0, 1, 1, 0, 16);
+        for y in 0..8 {
+            let i = t.idx(5, y, 5);
+            t.blocks[i] = 1;
+        }
+        for y in 0..4 {
+            for z in 8..12 {
+                for x in 8..12 {
+                    let i = t.idx(x, y, z);
+                    t.blocks[i] = 1;
+                }
+            }
+        }
+        t.mark_all_visible();
+        let keys: Vec<String> = (0..baked.len()).map(|i| i.to_string()).collect();
+        let (out, _, dropped) = mesh_chunk_lod_dropped(&t, &baked, &LodCtx::new(&t, &baked, &m, &lm, &keys), 0, 0, 4, None, false, false, None, false);
+        let mut d = dropped.clone();
+        d.sort();
+        assert_eq!(d, vec![[4, 0, 4], [4, 4, 4]], "the trunk's two cells");
+        assert!(out.values().map(|m| m.quads).sum::<usize>() > 0, "the stone cube stays mesh");
     }
 
     /// A one-block-thick wall (16 wide, 16 high) survives at every LOD level.
