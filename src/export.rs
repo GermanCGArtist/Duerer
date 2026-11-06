@@ -6,7 +6,7 @@
 
 use crate::anvil::{self, ChunkColumn, RegionFile};
 use crate::assets::Assets;
-use crate::mesh::{collect_tints, mesh_chunk, Clip, Tile, TintCtx};
+use crate::mesh::{collect_tints, Clip, Tile, TintCtx};
 use crate::model::{Baked, Baker};
 use crate::registry::Registry;
 use crate::textures::Materials;
@@ -49,6 +49,8 @@ pub struct Options {
     pub viewer_cache: bool,
     /// Only the viewer cache (and textures): no USD layers.
     pub cache_only: bool,
+    /// Hybrid LODs: detail states become Gaussian splats in the coarse levels (see splat.rs).
+    pub lod_splats: bool,
 }
 
 /// Non-empty meshes of a chunk with their materials, sorted by material name.
@@ -173,6 +175,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
     let mut overview_layers = Vec::new();
     let (mut region_keys, mut overview_keys) = (Vec::new(), Vec::new());
     let mut overview_quads = 0usize;
+    let mut splat_counts = [0usize; 3];
     let mut lod_quads = [0usize; 3];
     let mut lod_selection: Vec<(i32, i32, usize)> = Vec::new();
     let lod_center = o.lod_center.unwrap_or_else(|| o.region.map(|c| ((c.x1 + c.x2) / 2, (c.z1 + c.z2) / 2)).unwrap_or((0, 0)));
@@ -350,15 +353,18 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         let greedy = o.greedy;
         let lm: Vec<Option<crate::lod::LodMats>> = if o.lod { baked.iter().map(crate::lod::lod_mats).collect() } else { Vec::new() };
         let lod_keys: Vec<String> = if lm.is_empty() { Vec::new() } else { reg.snapshot().iter().take(baked.len()).map(|s| s.key()).collect() };
-        let lod_ctx = (!lm.is_empty()).then(|| crate::lod::LodCtx::new(&tile, &baked, &baker.mats, &lm, &lod_keys));
-        type Lods = (BTreeMap<u32, crate::mesh::MeshBuf>, Vec<BTreeMap<u32, crate::mesh::MeshBuf>>);
+        let detail: Option<Vec<bool>> = o.lod_splats.then(|| baked.iter().map(|b| crate::splat::is_detail(b, &baker.mats)).collect());
+        let lod_ctx = (!lm.is_empty()).then(|| crate::lod::LodCtx::new_excluding(&tile, &baked, &baker.mats, &lm, &lod_keys, detail.as_deref()));
+        let sun = crate::splat::sun_dir();
+        // full meshes, coarse levels, splats per coarse level (empty without --lod-splats)
+        type Lods = (BTreeMap<u32, crate::mesh::MeshBuf>, Vec<BTreeMap<u32, crate::mesh::MeshBuf>>, Vec<crate::splat::Splats>);
         type Cells = Option<(i32, Vec<crate::vcache::VCell>)>;
         type Done = (i32, i32, usize, u64, f32, f32, [usize; 3], usize, Option<Lods>, Cells);
         let results: Vec<Result<Option<Done>>> = to_mesh
             .par_iter()
             .zip(placed.par_iter())
             .map(|(c, extras)| {
-                let meshes = mesh_chunk(&tile, &baked, c.cx, c.cz, clip, cave, closed, greedy, tints, extras);
+                let (meshes, dquads) = crate::mesh::mesh_chunk_detail(&tile, &baked, c.cx, c.cz, clip, cave, closed, greedy, tints, extras, detail.as_deref());
                 let sort = |ms| sorted_meshes(ms, mats_list);
                 let sorted = sort(&meshes);
                 if sorted.is_empty() {
@@ -397,7 +403,8 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                 if o.lod {
                     // LOD exports write one layer per tile after all chunks are meshed
                     drop(sorted);
-                    return Ok(Some((c.cx, c.cz, quads, 0, lo, hi, lq, sel, Some((meshes, lods)), cells)));
+                    let splats: Vec<crate::splat::Splats> = if detail.is_some() { crate::lod::FACTORS.iter().map(|&f| crate::splat::build(&dquads, mats_list, f as f32, sun)).collect() } else { Vec::new() };
+                    return Ok(Some((c.cx, c.cz, quads, 0, lo, hi, lq, sel, Some((meshes, lods, splats)), cells)));
                 }
                 let path = out_dir.join("chunks").join(format!("c.{}.{}.{}", c.cx, c.cz, fmt.ext()));
                 let variants: Vec<usd::Variant> = vec![(crate::lod::NAMES[0], sorted)];
@@ -416,6 +423,9 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                         w.add_chunk_cells(cx, cz, my, &cs);
                     }
                     if let Some(l) = lods {
+                        for (i, sp) in l.2.iter().enumerate() {
+                            splat_counts[i] += sp.len();
+                        }
                         outs.push((cx, cz, lo.floor() as i32, hi.ceil() as i32, sel, l));
                     }
                     n_exported += 1;
@@ -472,7 +482,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                     .par_iter()
                     .filter(|_| usd_out)
                     .map(|((tz, tx), idx)| {
-                        let chunks: Vec<(i32, i32, Vec<usd::Variant>)> = idx
+                        let chunks: Vec<(i32, i32, Vec<usd::Variant>, &[crate::splat::Splats])> = idx
                             .iter()
                             .map(|&i| {
                                 let c = &outs[i];
@@ -480,7 +490,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                                 for (k, l) in c.5 .1.iter().enumerate() {
                                     v.push((crate::lod::NAMES[k + 1], sorted_meshes(l, mats_list)));
                                 }
-                                (c.0, c.1, v)
+                                (c.0, c.1, v, &c.5 .2[..])
                             })
                             .collect();
                         usd::write_tile_layer(&out_dir.join(usd::tile_file(*tx, *tz)), &chunks, o.lod_distances)
@@ -642,6 +652,8 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         "lod_center": [lod_center.0, lod_center.1],
         "lod_distances": o.lod_distances,
         "lod_quads": lod_quads,
+        "lod_splats": o.lod_splats,
+        "splats_per_level": splat_counts,
         "chunk_payloads": o.lod,
         "overview_layers": overview_layers.len(),
         "overview_quads": overview_quads,

@@ -1,5 +1,14 @@
 # Dürer changelog
 
+## v0.4.0 (2026-11-06)
+
+* `--lod-splats`: hybrid LODs. Coarse levels re-voxelise only the bulk; leaves, plants, glass, panes, fences,
+  torches … become Gaussian splats (`DetailSplats`, `ParticleField3DGaussianSplat`) inside each coarse LOD
+  item, built from the full-detail quads by moment matching (colour, coverage opacity, baked sun).
+  Renders in Blender 5.3 (EEVEE, Cycles). Test area: level 2 = 23k quads + 13k splats.
+* `tools/lod_level_flat.py` (one LOD level everywhere, flattened, for Blender), `tools/splat_proto.py`.
+* Materials record alpha coverage. 56 tests (4 new for splats). Not combinable with `--viewer-cache` yet.
+
 ## v0.3.1 (2026-11-05)
 
 * Stable shadows: casters inside the view are the view's own tiles (same detail, cross-faded), casters outside

@@ -99,7 +99,14 @@ pub struct LodCtx<'a> {
 }
 
 impl<'a> LodCtx<'a> {
+    #[allow(dead_code)] // tests; the exporter uses new_excluding
     pub fn new(tile: &Tile, baked: &[Baked], mats: &Materials, lm: &'a [Option<LodMats>], keys: &[String]) -> Self {
+        Self::new_excluding(tile, baked, mats, lm, keys, None)
+    }
+
+    /// As `new`, but states marked in `exclude` (splat detail, see splat.rs) count as air for the
+    /// coarse cells: the coarse levels re-voxelise only the bulk.
+    pub fn new_excluding(tile: &Tile, baked: &[Baked], mats: &Materials, lm: &'a [Option<LodMats>], keys: &[String], exclude: Option<&[bool]>) -> Self {
         let mut order: Vec<usize> = (0..keys.len()).collect();
         order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
         let mut rank = vec![0u32; keys.len()];
@@ -109,8 +116,11 @@ impl<'a> LodCtx<'a> {
         let kind = baked
             .iter()
             .zip(lm)
-            .map(|(b, m)| {
-                if structural(b) && m.is_some() {
+            .enumerate()
+            .map(|(i, (b, m))| {
+                if exclude.is_some_and(|e| e.get(i).copied().unwrap_or(false)) {
+                    0
+                } else if structural(b) && m.is_some() {
                     2
                 } else if thin(b) && m.is_some() {
                     3

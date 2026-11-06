@@ -344,7 +344,27 @@ pub fn collect_tints(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Optio
 /// export gets solid side walls (cross-sections) and a bedrock floor instead of open cuts.
 #[allow(clippy::too_many_arguments)]
 pub fn mesh_chunk(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Option<Clip>, cave_cull: bool, closed: bool, greedy: bool, tints: Option<&TintCtx>, extras: &[Placed]) -> BTreeMap<u32, MeshBuf> {
+    mesh_chunk_detail(tile, baked, cx, cz, clip, cave_cull, closed, greedy, tints, extras, None).0
+}
+
+/// `mesh_chunk`, additionally returning every visible full-detail quad of the block states marked in
+/// `detail` (chunk-local positions, resolved materials, before greedy merging) for splat LODs.
+#[allow(clippy::too_many_arguments)]
+pub fn mesh_chunk_detail(
+    tile: &Tile,
+    baked: &[Baked],
+    cx: i32,
+    cz: i32,
+    clip: Option<Clip>,
+    cave_cull: bool,
+    closed: bool,
+    greedy: bool,
+    tints: Option<&TintCtx>,
+    extras: &[Placed],
+    detail: Option<&[bool]>,
+) -> (BTreeMap<u32, MeshBuf>, Vec<crate::splat::DetailQuad>) {
     let mut out: BTreeMap<u32, MeshBuf> = BTreeMap::new();
+    let mut dq: Vec<crate::splat::DetailQuad> = Vec::new();
     let mut gm = crate::greedy::Greedy::default();
     let cell = |x: i32, y: i32, z: i32| -> Cell {
         if closed {
@@ -402,6 +422,7 @@ pub fn mesh_chunk(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Option<C
                 let ox = x as f32;
                 let oy = wy as f32;
                 let oz = z as f32;
+                let is_detail = detail.is_some_and(|d| d.get(s as usize).copied().unwrap_or(false));
                 for q in &b.quads {
                     if let Some(d) = q.cull {
                         let (dx, dy, dz) = d.offset();
@@ -435,6 +456,10 @@ pub fn mesh_chunk(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Option<C
                                 continue;
                             }
                         }
+                    }
+                    if is_detail {
+                        let pos = q.pos.map(|p| [p[0] + ox, p[1] + oy, p[2] + oz]);
+                        dq.push(crate::splat::DetailQuad { pos, mat: resolve(q.tint, q.mat) });
                     }
                     if greedy {
                         if let Some(mi) = q.merge {
@@ -524,7 +549,7 @@ pub fn mesh_chunk(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Option<C
         }
     }
     gm.flush(&mut out);
-    out
+    (out, dq)
 }
 
 #[cfg(test)]

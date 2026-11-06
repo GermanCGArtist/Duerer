@@ -1,4 +1,4 @@
-# Dürer v0.1.14 – Notes
+# Dürer v0.4.0 – Notes
 
 (Earlier notes carried over; version additions at the end.)
 
@@ -844,3 +844,45 @@ cascade is redrawn every 2nd frame. Bench (`/Volumes/T7_01/duerrer/v0.3.1_202611
 
 Not tested interactively; residual: when a tile switches level outside the view it changes its shadow at the
 next cascade redraw without a fade (behind the camera only).
+
+## v0.4.0 (2026-11-06): hybrid LODs – bulk meshes + Gaussian splats (`--lod-splats`)
+
+Made in the main session, based on v0.3.1 (the viewer session keeps v0.2.x/v0.3.x).
+
+**Feasibility (checked first):** OpenUSD 26.x has `UsdVol.ParticleField3DGaussianSplat` (positions
+point3f[], orientations quatf[], scales float3[] = standard deviations, opacities float[], radiance SH
+degree + coefficients float3[]); also a surflet kernel API. Blender 5.3 imports it as a POINTCLOUD with
+`position`, `scale`, `rotation`, `radiance:base` (SH0 rgb + opacity) and draws real Gaussians in EEVEE and
+Cycles (test renders). Point clouds must sit under a typed Xform hierarchy: a splat prim below a typeless
+prim lost the Y-up→Z-up conversion in Blender, hence `DetailSplats` lives inside the LOD item.
+
+**Design:**
+* Detail states (`splat::is_detail`): non-fluid with geometry and (no full side, or any cutout/translucent
+  material). Thin walls (panes, bars, fences, walls) included. `LodCtx::new_excluding` treats them as air,
+  so coarse cells re-voxelise only the bulk.
+* `mesh::mesh_chunk_detail` records every visible full-detail quad of detail states (after culling, before
+  greedy merging; chunk-local, resolved tint material).
+* `splat::build` per coarse level: groups per cell (+ facing direction at 2-block cells; coarser levels merge
+  all directions = volumetric, ~3x fewer splats than the prototype at level 2), area-weighted moment matching
+  (rectangle second moment (u u^T + v v^T)/12), cyclic Jacobi eigen decomposition -> rotation (right-handed,
+  axes sorted by extent) + scales (thin axis >= 0.03 cell, others >= 0.08), opacity = sum(A coverage) /
+  (2 pi s1 s2) clamped 0.02-0.99, colour = coverage-weighted texel average x (0.45 + 0.65 mean |n.sun|)
+  with the `lights.usda` sun. `Material::coverage` = visible-texel share (cutout) or mean alpha (translucent).
+* USD: `.../Lod/lodN/DetailSplats` with SH degree 0 (c = (rgb - 0.5)/SH0) + per-point `primvars:displayColor`.
+
+**Test (256x256 around the glass towers, `export/v0.4.0_*_glass-tower-splats/`):** 0.90 s, 55.6 MB (v0.1.14
+mesh-only: 47.9 MB); UsdValidation 0 errors. Level 1/2/3: bulk 94k/23k/4.9k quads + 119k/13.4k/4.4k splats
+(mesh-only 111k/27k/6.4k quads). Detail = 305k of 684k full-detail quads here (mostly leaves). Blender 5.3
+EEVEE renders (`v040_compare.png`): the glass tower keeps its banding and grid, glass walkways stay
+see-through, trees keep separate canopies instead of leaf cubes.
+
+**Prototype:** `tools/splat_proto.py` (Python, pxr + numpy), the first version on exported USD, kept for
+reference.
+
+**Open / simplifications (flagged):**
+* Baked lighting: splats carry radiance; with another sun or a night scene they no longer match the meshes.
+* Glass reads slightly milky; per-kind opacity tuning not done.
+* Level 1 (2-block cells) keeps per-direction groups: 119k splats, more than its bulk quads.
+* `--lod-splats` is refused together with `--viewer-cache` until the viewer has a splat pass.
+* Storm (usdview) converts particle fields to points; not checked visually. hdCycles in usdview has no splats.
+* The overview (merged lod3 per tile) is still mesh-only.

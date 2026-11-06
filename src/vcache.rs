@@ -644,7 +644,7 @@ mod tests {
     /// A flat 16x16-column plateau at one coarse level meshes to a closed box whose top uses the top material.
     #[test]
     fn coarse_node_of_a_plateau() {
-        let mats: Vec<Material> = (0..300).map(|i| Material { name: format!("m{i}"), file: None, kind: MatKind::Opaque, color: [0.5; 3], layers: vec![], force: None, emissive: None }).collect();
+        let mats: Vec<Material> = (0..300).map(|i| Material { name: format!("m{i}"), file: None, kind: MatKind::Opaque, color: [0.5; 3], layers: vec![], force: None, emissive: None, coverage: 1.0 }).collect();
         let mut cols = HashMap::new();
         for z in 0..16 {
             for x in 0..16 {

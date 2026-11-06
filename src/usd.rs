@@ -240,6 +240,39 @@ mod data {
             set(d, p, "variability", Value::Variability(Variability::Uniform));
         }
     }
+    /// `ParticleField3DGaussianSplat` prim (UsdVol, OpenUSD 26.x) with degree-0 spherical harmonics
+    /// (radiance = 0.5 + SH0 * c) and a per-point displayColor for viewers without splat support.
+    pub fn splat_prim(d: &mut Data, path: &str, g: &crate::splat::Splats) -> Result<()> {
+        const SH0: f32 = 0.282_094_8;
+        let p = sp(path)?;
+        prim(d, &p, "ParticleField3DGaussianSplat");
+        set(
+            d,
+            &p,
+            "propertyChildren",
+            toks(&["extent", "opacities", "orientations", "positions", "primvars:displayColor", "radiance:sphericalHarmonicsCoefficients", "radiance:sphericalHarmonicsDegree", "scales"]),
+        );
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for (c, s) in g.pos.iter().zip(&g.scale) {
+            let r = 3.0 * s[0].max(s[1]).max(s[2]);
+            for i in 0..3 {
+                lo[i] = lo[i].min(c[i] - r);
+                hi[i] = hi[i].max(c[i] + r);
+            }
+        }
+        let a = |n: &str| sp(&format!("{path}.{n}"));
+        attr(d, &a("extent")?, "float3[]", v3(&[lo, hi]), None, false);
+        attr(d, &a("positions")?, "point3f[]", v3(&g.pos), None, false);
+        attr(d, &a("orientations")?, "quatf[]", Value::QuatfVec(g.rot.iter().map(|q| openusd::gf::Quatf { w: q[0], x: q[1], y: q[2], z: q[3] }).collect()), None, false);
+        attr(d, &a("scales")?, "float3[]", v3(&g.scale), None, false);
+        attr(d, &a("opacities")?, "float[]", Value::FloatVec(g.opacity.clone()), None, false);
+        attr(d, &a("radiance:sphericalHarmonicsDegree")?, "int", Value::Int(0), None, true);
+        let sh: Vec<[f32; 3]> = g.color.iter().map(|c| c.map(|v| (v - 0.5) / SH0)).collect();
+        attr(d, &a("radiance:sphericalHarmonicsCoefficients")?, "float3[]", v3(&sh), None, false);
+        attr(d, &a("primvars:displayColor")?, "color3f[]", v3(&g.color), Some("vertex"), false);
+        Ok(())
+    }
+
     /// One mesh prim at `mp` (an absolute prim path, possibly inside a variant).
     /// `binding`: Some(scope) = `rel material:binding = <scope/mat>`; None = inherit the binding class
     /// `/World/Materials/_bind_<mat>` (see `BIND_CLASS`).
@@ -308,13 +341,14 @@ pub fn chunk_data(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
     let chunks = sp("/World/Chunks")?;
     prim(&mut d, &chunks, "Scope");
     set(&mut d, &chunks, "primChildren", toks(&[&name]));
-    chunk_into(&mut d, "/World/Chunks", cx, cz, variants, lod)?;
+    chunk_into(&mut d, "/World/Chunks", cx, cz, variants, lod, &[])?;
     Ok(d)
 }
 
 /// Author chunk prim `<parent>/c_X_Z` with all its contents into `d` (the parent's primChildren
 /// are the caller's business).
-pub fn chunk_into(d: &mut openusd::sdf::Data, parent: &str, cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) -> Result<()> {
+/// `splats[i]`: Gaussian splats of coarse level i+1 (`variants[i + 1]`), written as `DetailSplats`.
+pub fn chunk_into(d: &mut openusd::sdf::Data, parent: &str, cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds, splats: &[crate::splat::Splats]) -> Result<()> {
     use data::*;
     let mut d = d;
     let name = format!("c_{}_{}", prim_coord(cx), prim_coord(cz));
@@ -365,8 +399,12 @@ pub fn chunk_into(d: &mut openusd::sdf::Data, parent: &str, cx: i32, cz: i32, va
             let ip = format!("{lp}/{vname}");
             let ipath = sp(&ip)?;
             prim(&mut d, &ipath, "Xform");
-            if !meshes.is_empty() {
-                let names: Vec<&str> = meshes.iter().map(|(m, _)| m.name.as_str()).collect();
+            let sp_i = if i > 0 { splats.get(i - 1).filter(|s| !s.is_empty()) } else { None };
+            if !meshes.is_empty() || sp_i.is_some() {
+                let mut names: Vec<&str> = meshes.iter().map(|(m, _)| m.name.as_str()).collect();
+                if sp_i.is_some() {
+                    names.push("DetailSplats");
+                }
                 set(&mut d, &ipath, "primChildren", toks(&names));
             }
             if i > 0 {
@@ -375,6 +413,9 @@ pub fn chunk_into(d: &mut openusd::sdf::Data, parent: &str, cx: i32, cz: i32, va
             }
             for (mat, m) in meshes {
                 mesh(&mut d, &format!("{ip}/{}", mat.name), mat, m, None)?;
+            }
+            if let Some(g) = sp_i {
+                splat_prim(&mut d, &format!("{ip}/DetailSplats"), g)?;
             }
         }
         let hp = format!("{cpath}/LodDistance");
@@ -485,7 +526,7 @@ pub fn tile_file(tx: i32, tz: i32) -> String {
 /// Tile layer (USDC, v0.1.14): the chunks of one 8x8-chunk tile under `/Tile` (defaultPrim), loaded
 /// as one payload. One file per tile instead of per chunk: ~64x fewer files (exFAT and other
 /// cluster-based file systems waste up to a cluster per file) and one payload arc per tile.
-pub fn write_tile_layer(path: &Path, chunks: &[(i32, i32, Vec<Variant>)], lod: LodThresholds) -> Result<u64> {
+pub fn write_tile_layer(path: &Path, chunks: &[(i32, i32, Vec<Variant>, &[crate::splat::Splats])], lod: LodThresholds) -> Result<u64> {
     use data::*;
     let mut d = Data::new();
     let root = sp("/")?;
@@ -498,8 +539,8 @@ pub fn write_tile_layer(path: &Path, chunks: &[(i32, i32, Vec<Variant>)], lod: L
     prim(&mut d, &t, "Xform");
     let names: Vec<String> = chunks.iter().map(|c| format!("c_{}_{}", prim_coord(c.0), prim_coord(c.1))).collect();
     set(&mut d, &t, "primChildren", toks(&names.iter().map(|s| s.as_str()).collect::<Vec<_>>()));
-    for (cx, cz, variants) in chunks {
-        chunk_into(&mut d, "/Tile", *cx, *cz, variants, lod)?;
+    for (cx, cz, variants, splats) in chunks {
+        chunk_into(&mut d, "/Tile", *cx, *cz, variants, lod, splats)?;
     }
     let usdc = openusd::sdf::LayerRegistry::find_by_id("usdc").ok_or_else(|| anyhow::anyhow!("openusd: no usdc format"))?;
     let mut buf = std::io::Cursor::new(Vec::with_capacity(1 << 22));
@@ -807,7 +848,7 @@ mod tests {
     use openusd::sdf::{AbstractData, LayerRegistry};
 
     fn mat(name: &str) -> Material {
-        Material { name: name.into(), file: None, kind: MatKind::Opaque, color: [0.25, 0.5, 0.123456], layers: vec![], force: None, emissive: None }
+        Material { name: name.into(), file: None, kind: MatKind::Opaque, color: [0.25, 0.5, 0.123456], layers: vec![], force: None, emissive: None, coverage: 1.0 }
     }
 
     /// Direct SdfData must equal what openusd parses from the text, and give identical crate bytes.

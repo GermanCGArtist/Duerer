@@ -1,4 +1,4 @@
-# Dürer v0.3.1
+# Dürer v0.4.0
 
 Fast, multithreaded CLI that exports Minecraft Java worlds (1.18+, tested with 26.1.2 /
 DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) for Blender (Cycles).
@@ -10,10 +10,10 @@ Since v0.2.0 it also writes a GPU-ready cache for **`viewer`**, a real-time rast
 Requires Rust ≥ 1.96 (openusd's MSRV; tested with cargo 1.99.1).
 
 ```bash
-cd Versions/v0.3.1
+cd Versions/v0.4.0
 cargo build --release         # workspace: duerer (exporter) + viewer
 cp target/release/duerer target/release/viewer bin/
-cargo test --release -p duerer   # 52 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
+cargo test --release -p duerer   # 56 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
 ```
 
 `bin/duerer` and `bin/viewer` are the built binaries of this version (macOS arm64). You can delete `target/` to
@@ -27,7 +27,7 @@ duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x
               [--dimension overworld|the_nether|the_end|ns:id] [--threads N]
               [--client-jar <jar>] [--no-textures] [--no-cave-cull] [--no-wall-seeds]
               [--open-edges] [--water-opacity F] [--format usdc|usda] [--no-greedy] [--no-biome-tint] [--biome-blend R] [--tint-step S] [--light-strength K] [--no-emission]
-              [--lod] [--lod-center=x,z] [--lod-distances d1,d2,d3] [--texture-scale N]
+              [--lod] [--lod-center=x,z] [--lod-distances d1,d2,d3] [--lod-splats] [--texture-scale N]
               [--viewer-cache] [--cache-only]
 ```
 
@@ -111,6 +111,26 @@ duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x
   stay crisp. Alternatively set Image Texture interpolation to *Closest* in Blender
   (`tools/blender_render.py` does that).
 
+### Hybrid LODs: meshes + Gaussian splats (`--lod-splats`, v0.4.0)
+
+Coarse re-voxelisation turns trees into leaf cubes and one-block glass walls into solid slabs. With
+`--lod-splats` the coarse levels (lod1–lod3) are split:
+
+* **bulk mesh**: the level re-voxelised from the bulk blocks only (terrain, stone, planks, water …);
+* **`DetailSplats`** (`ParticleField3DGaussianSplat`, OpenUSD 26.x) inside the same LOD item, built from the
+  *full-detail* quads of the detail blocks: leaves, plants, flowers, glass, panes, bars, fences, walls,
+  torches, lanterns – everything non-fluid that is thin, has no full side or uses a cutout/translucent
+  material. Quads are merged per cell of the level (2/4/8 blocks; per facing direction at 2) by
+  area-weighted moment matching; colour = average texel colour × alpha coverage with the sun of
+  `lights.usda` baked in (splats are not lit by renderers), opacity = covered area.
+
+Full detail (level 0) stays exact meshes. The splats switch with their level, so the usdview plugin, the
+static selection and `lod_select.py` work unchanged. **Blender 5.3** imports DetailSplats as Gaussian-splat
+point clouds and renders them in EEVEE and Cycles; `tools/lod_level_flat.py <world.usda> <level> <out.usdc>`
+writes a flattened stage with one level visible everywhere for that. Not combinable with `--viewer-cache`
+yet (the real-time viewer does not draw splats). Test area 256×256 (glass towers, trees): level 1/2/3 =
+94k/23k/4.9k bulk quads + 119k/13k/4.4k splats (mesh-only levels: 111k/27k/6.4k quads).
+
 ## Output
 
 ```
@@ -146,7 +166,7 @@ instead of all arcs on `/World` makes loading chunks ~50× faster.
 ## Viewer
 
 ```bash
-cd Versions/v0.3.1
+cd Versions/v0.4.0
 duerer export <world> --out <out> --cache-only [--region=…]      # or --viewer-cache next to the USD export
 cargo run --release -p viewer -- <out>                            # <out> or <out>/viewer_cache
 ```

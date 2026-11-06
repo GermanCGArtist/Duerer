@@ -51,6 +51,9 @@ pub struct Material {
     pub force: Option<MatKind>,
     /// Emission texture (relative path) and strength multiplier.
     pub emissive: Option<(String, f32)>,
+    /// Alpha coverage of the texture (0..1): share of visible texels (cutout) or mean alpha
+    /// (translucent); 1 for opaque and flat materials. Used for Gaussian-splat opacity.
+    pub coverage: f32,
 }
 
 pub struct Materials {
@@ -157,7 +160,7 @@ impl Materials {
         }
         let name = self.unique_name(key);
         let id = self.list.len() as u32;
-        self.list.push(Material { name, file: None, kind, color, layers: vec![], force: Some(kind), emissive: None });
+        self.list.push(Material { name, file: None, kind, color, layers: vec![], force: Some(kind), emissive: None, coverage: 1.0 });
         self.map.insert(k, id);
         id
     }
@@ -223,11 +226,14 @@ impl Materials {
         let name = self.unique_name(&name_base);
         let id = self.list.len() as u32;
         let mat = match base {
-            None => Material { name, file: None, kind: force.unwrap_or(MatKind::Opaque), color: [1.0, 0.0, 1.0], layers: layers.to_vec(), force, emissive: None },
+            None => Material { name, file: None, kind: force.unwrap_or(MatKind::Opaque), color: [1.0, 0.0, 1.0], layers: layers.to_vec(), force, emissive: None, coverage: 1.0 },
             Some(img) => {
                 let (mut sum, mut n) = ([0f64; 3], 0f64);
                 let (mut any_partial, mut any_zero) = (false, false);
+                let (mut alpha_sum, mut texels) = (0f64, 0f64);
                 for p in img.pixels() {
+                    alpha_sum += p[3] as f64 / 255.0;
+                    texels += 1.0;
                     match p[3] {
                         0 => any_zero = true,
                         255 => {}
@@ -248,6 +254,11 @@ impl Materials {
                     MatKind::Opaque
                 });
                 let color = if n > 0.0 { [(sum[0] / n / 255.0) as f32, (sum[1] / n / 255.0) as f32, (sum[2] / n / 255.0) as f32] } else { [0.5; 3] };
+                let coverage = match kind {
+                    MatKind::Cutout | MatKind::Glow => (n / texels.max(1.0)) as f32,
+                    MatKind::Translucent => (alpha_sum / texels.max(1.0)) as f32,
+                    _ => 1.0,
+                };
                 let rel = format!("textures/{name}.png");
                 let out = self.out_root.join(&rel);
                 let up = |i: &RgbaImage| -> RgbaImage {
@@ -277,7 +288,7 @@ impl Materials {
                     None => None,
                 };
                 up(&img).save(&out)?;
-                Material { name, file: Some(rel), kind, color, layers: layers.to_vec(), force, emissive }
+                Material { name, file: Some(rel), kind, color, layers: layers.to_vec(), force, emissive, coverage }
             }
         };
         self.list.push(mat);
