@@ -10,6 +10,16 @@
 //! F1 hide HUD, F2 screenshot (<cache>/screenshots/), F3 tint by LOD level, F4 shadows, F6 SSAO,
 //! F7 bloom, [ / ] sun lower / higher, Shift+[ / ] sun around, Esc release mouse
 //! (Esc again or Cmd+Q quit), V toggle vsync, P print camera.
+// House style for dense geometry / GPU code: index loops over parallel arrays, wide helper
+// signatures and tuple types are deliberate; clippy's alternatives are not clearer here.
+#![allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::needless_range_loop,
+    clippy::field_reassign_with_default,
+    clippy::large_enum_variant,
+    clippy::chunks_exact_to_as_chunks
+)]
 
 mod cache;
 mod render;
@@ -77,7 +87,29 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args> {
-    let mut a = Args { dir: PathBuf::new(), px: 4.0, mem_mb: 8192, upload_mb: 64, threads: 6, size: (1600, 900), vsync: true, bench: None, bench_out: None, pos: None, look: None, screenshot: None, after: 5.0, fov: 70.0, lod_tint: false, bench_center: None, fade: 0.35, exposure: 0.72, fx: true, fx_list: None, sun: (48.0, 35.0) };
+    let mut a = Args {
+        dir: PathBuf::new(),
+        px: 4.0,
+        mem_mb: 8192,
+        upload_mb: 64,
+        threads: 6,
+        size: (1600, 900),
+        vsync: true,
+        bench: None,
+        bench_out: None,
+        pos: None,
+        look: None,
+        screenshot: None,
+        after: 5.0,
+        fov: 70.0,
+        lod_tint: false,
+        bench_center: None,
+        fade: 0.35,
+        exposure: 0.72,
+        fx: true,
+        fx_list: None,
+        sun: (48.0, 35.0),
+    };
     let mut it = std::env::args().skip(1);
     let mut dir = None;
     let floats = |s: &str| -> Result<Vec<f32>> { s.split(',').map(|v| v.trim().parse::<f32>().map_err(Into::into)).collect() };
@@ -318,6 +350,7 @@ struct FrameStats {
     fading: u32,
     shadow_draws: u32,
     shadow_quads: u64,
+    splats: u64,
 }
 
 struct Bench {
@@ -363,6 +396,8 @@ struct State {
     shadow_split: Vec<bool>,
     /// per cascade: nodes it waited for when last rendered (redraw once they arrive)
     shadow_missing: [Vec<u32>; render::CASCADES],
+    /// far cascade drawn while view tiles inside it were fading: redraw once they settle
+    shadow_dirty: [bool; render::CASCADES],
     fx_ao: bool,
     fx_bloom: bool,
     /// sun elevation / azimuth in degrees
@@ -380,7 +415,16 @@ impl State {
     fn new(window: Arc<Window>, args: Args) -> Result<State> {
         let t = Instant::now();
         let cache = Arc::new(Cache::open(&args.dir)?);
-        println!("cache: {} nodes, {} roots (level {}), {} materials, max quads/node {}, open {:.0} ms\n  {}", cache.nodes.len(), cache.roots.len(), cache.max_level, cache.materials.len(), cache.max_quads, t.elapsed().as_secs_f64() * 1e3, cache.info);
+        println!(
+            "cache: {} nodes, {} roots (level {}), {} materials, max quads/node {}, open {:.0} ms\n  {}",
+            cache.nodes.len(),
+            cache.roots.len(),
+            cache.max_level,
+            cache.materials.len(),
+            cache.max_quads,
+            t.elapsed().as_secs_f64() * 1e3,
+            cache.info
+        );
         let gpu = Gpu::new(window, &cache, &args)?;
         let n = cache.nodes.len();
         let (lo, hi) = cache.extent;
@@ -419,6 +463,7 @@ impl State {
             shadow_sun: [0.0; 3],
             shadow_split: vec![false; n],
             shadow_missing: Default::default(),
+            shadow_dirty: [false; render::CASCADES],
             fx_shadows: args.fx && args.fx_list.as_ref().is_none_or(|l| l.contains("shadows")),
             fx_ao: args.fx && args.fx_list.as_ref().is_none_or(|l| l.contains("ao")),
             fx_bloom: args.fx && args.fx_list.as_ref().is_none_or(|l| l.contains("bloom")),
@@ -460,7 +505,8 @@ impl State {
             return;
         }
         // empty node: tiny placeholder so residency is uniform
-        let buf = l.buf.unwrap_or_else(|| self.gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 4, usage: wgpu::BufferUsages::VERTEX, mapped_at_creation: false }));
+        let buf =
+            l.buf.unwrap_or_else(|| self.gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 4, usage: wgpu::BufferUsages::VERTEX, mapped_at_creation: false }));
         self.resident_bytes += l.bytes;
         self.resident[id as usize] = Some(Resident { buf, bytes: l.bytes });
         self.last_used[id as usize] = self.frame;
@@ -550,7 +596,16 @@ impl State {
     /// change level together with what is seen). Own split state with the view's hysteresis, so
     /// casters do not flip between levels; missing children are requested (low priority).
     /// Returns (casters, missing nodes this cascade waits for).
-    fn shadow_outside(&mut self, planes: &[[f32; 4]], view_planes: &[[f32; 4]], cam: [f32; 3], ppb_k: f32, thr: f32, min_cell: f32, wanted: &mut Vec<(f32, u32)>) -> (Vec<u32>, Vec<u32>) {
+    fn shadow_outside(
+        &mut self,
+        planes: &[[f32; 4]],
+        view_planes: &[[f32; 4]],
+        cam: [f32; 3],
+        ppb_k: f32,
+        thr: f32,
+        min_cell: f32,
+        wanted: &mut Vec<(f32, u32)>,
+    ) -> (Vec<u32>, Vec<u32>) {
         let mut out = Vec::new();
         let mut missing = Vec::new();
         let mut stack: Vec<u32> = self.cache.roots.clone();
@@ -594,7 +649,7 @@ impl State {
                     }
                 }
             }
-            if self.cache.nodes[i].qo > 0 && self.resident[i].is_some() {
+            if (self.cache.nodes[i].qo > 0 || self.cache.nodes[i].ns > 0) && self.resident[i].is_some() {
                 out.push(id);
             }
         }
@@ -786,14 +841,17 @@ impl State {
         }
         self.prev_drawn = draws.iter().map(|d| d.1).collect();
         self.stats.fading = fading_out;
-        if std::env::var("DV_DEBUG").is_ok() && self.frame % 60 == 0 {
+        if std::env::var("DV_DEBUG").is_ok() && self.frame.is_multiple_of(60) {
             let fin = draws.iter().filter(|d| d.2 > 0.0 && d.2 < 1.0).count();
             eprintln!("fade: {} fading in, {} fading out, {} drawn", fin, fading_out, draws.len());
         }
 
         // ---- eviction (LRU over nodes not visited for a while) ----
-        if self.frame % 30 == 0 && self.resident_bytes > self.args.mem_mb << 20 {
-            let mut cand: Vec<(u64, u32)> = (0..self.resident.len() as u32).filter(|&i| self.resident[i as usize].is_some() && self.cache.nodes[i as usize].level < self.cache.max_level && self.last_used[i as usize] + 60 < self.frame).map(|i| (self.last_used[i as usize], i)).collect();
+        if self.frame.is_multiple_of(30) && self.resident_bytes > self.args.mem_mb << 20 {
+            let mut cand: Vec<(u64, u32)> = (0..self.resident.len() as u32)
+                .filter(|&i| self.resident[i as usize].is_some() && self.cache.nodes[i as usize].level < self.cache.max_level && self.last_used[i as usize] + 60 < self.frame)
+                .map(|i| (self.last_used[i as usize], i))
+                .collect();
             cand.sort();
             let target = (self.args.mem_mb << 20) * 9 / 10;
             for (_, i) in cand {
@@ -830,30 +888,45 @@ impl State {
             // a cascade also needs redrawing when a caster it waited for has arrived, or (near
             // cascades) while view nodes inside it cross-fade
             let arrived = |i: usize| self.shadow_missing[i].iter().any(|&c| self.is_ready(c));
-            let fading_in = |c: &Cascade| draws.iter().any(|&(_, id, f)| f > -1.0 && f < 1.0 && {
-                let n = &self.cache.nodes[id as usize];
-                box_visible(&c.planes, sub(n.lo, cam), sub(n.hi, cam))
-            });
+            let fading_in = |c: &Cascade| {
+                draws.iter().any(|&(_, id, f)| {
+                    f > -1.0 && f < 1.0 && {
+                        let n = &self.cache.nodes[id as usize];
+                        box_visible(&c.planes, sub(n.lo, cam), sub(n.hi, cam))
+                    }
+                })
+            };
             let mut due: Vec<usize> = Vec::new();
             for i in 0..2 {
                 if drift(i, &casc[i]) > if i == 0 { 0.02 } else { 0.04 } || arrived(i) || fading_in(&casc[i]) {
                     due.push(i);
                 }
             }
-            let far = (2..casc.len()).map(|i| (if arrived(i) { 1.0 } else { 0.0 } + drift(i, &casc[i]), i)).filter(|d| d.0 > 0.04).max_by(|a, b| a.0.total_cmp(&b.0));
+            // far cascades take level switches at mid-fade only, so they must be redrawn once the
+            // view's transitions inside them are over (else e.g. a coarse tile that was fading out
+            // when the map was drawn keeps casting until the camera moves)
+            let mut settled = [false; render::CASCADES];
+            let mut dirty = self.shadow_dirty;
+            for i in 2..casc.len() {
+                if fading_in(&casc[i]) {
+                    dirty[i] = true;
+                } else if dirty[i] {
+                    settled[i] = true;
+                }
+            }
+            let far = (2..casc.len()).map(|i| (if arrived(i) || settled[i] { 1.0 } else { 0.0 } + drift(i, &casc[i]), i)).filter(|d| d.0 > 0.04).max_by(|a, b| a.0.total_cmp(&b.0));
+            self.shadow_dirty = dirty;
             // far cascades: one every 2nd frame at most (they are large; a slightly older map
             // stays correct, uncovered edges fall back to the next cascade)
             if let Some((d, i)) = far {
-                if self.frame % 2 == 0 || d >= 1.0 {
+                if self.frame.is_multiple_of(2) || d >= 1.0 {
                     due.push(i);
                 }
             }
             // first frames / sun change: everything
             for i in 0..casc.len() {
-                if self.shadow_m[i].is_none() || sun_moved {
-                    if !due.contains(&i) {
-                        due.push(i);
-                    }
+                if (self.shadow_m[i].is_none() || sun_moved) && !due.contains(&i) {
+                    due.push(i);
                 }
             }
             for i in due {
@@ -886,7 +959,7 @@ impl State {
                         }
                     }
                     let n = &self.cache.nodes[id as usize];
-                    if n.qo > 0 && seen.insert(id) && box_visible(&c.planes, sub(n.lo, cam), sub(n.hi, cam)) {
+                    if (n.qo > 0 || n.ns > 0) && seen.insert(id) && box_visible(&c.planes, sub(n.lo, cam), sub(n.hi, cam)) {
                         list.push((id, f));
                     }
                 }
@@ -894,10 +967,14 @@ impl State {
                 list.extend(outside.into_iter().map(|id| (id, 1.0)));
                 shadow_draws.push((i, list));
                 self.shadow_missing[i] = missing;
+                self.shadow_dirty[i] = false;
                 self.shadow_m[i] = Some((c.m, c.far, c.r, cam, c.center));
             }
-            if std::env::var("DV_DEBUG").is_ok() && self.frame % 120 == 0 {
-                let q: Vec<String> = shadow_draws.iter().map(|(ci, l)| format!("c{} {} draws {:.1} M quads", ci, l.len(), l.iter().map(|&(i, _)| self.cache.nodes[i as usize].qo as f64).sum::<f64>() / 1e6)).collect();
+            if std::env::var("DV_DEBUG").is_ok() && self.frame.is_multiple_of(120) {
+                let q: Vec<String> = shadow_draws
+                    .iter()
+                    .map(|(ci, l)| format!("c{} {} draws {:.1} M quads", ci, l.len(), l.iter().map(|&(i, _)| self.cache.nodes[i as usize].qo as f64).sum::<f64>() / 1e6))
+                    .collect();
                 eprintln!("shadow cascades: {}", q.join(" | "));
             }
         }
@@ -964,7 +1041,11 @@ impl State {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow"),
                 color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &g.shadow_layers[ci], depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &g.shadow_layers[ci],
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
                 timestamp_writes: first_ts.take().map(ts_begin),
                 occlusion_query_set: None,
             });
@@ -975,10 +1056,27 @@ impl State {
                 let n = &self.cache.nodes[id as usize];
                 let Some(r) = &self.resident[id as usize] else { continue };
                 rp.set_push_constants(wgpu::ShaderStages::VERTEX_FRAGMENT, 0, bytemuck::bytes_of(&push(n, fade, ci as f32)));
+                if n.qo == 0 {
+                    continue;
+                }
                 rp.set_vertex_buffer(0, r.buf.slice(..));
                 rp.draw_indexed(0..n.qo * 6, 0, 0..1);
                 self.stats.shadow_draws += 1;
                 self.stats.shadow_quads += n.qo as u64;
+            }
+            // detail splats cast too (alpha-tested), so distant trees keep their shadows
+            rp.set_pipeline(&g.splat_shadow);
+            let no_splat_shadow = std::env::var("DV_NO_SPLAT_SHADOW").is_ok();
+            for &(id, fade) in list.iter().filter(|_| !no_splat_shadow) {
+                let n = &self.cache.nodes[id as usize];
+                let Some(r) = &self.resident[id as usize] else { continue };
+                if n.ns == 0 {
+                    continue;
+                }
+                rp.set_push_constants(wgpu::ShaderStages::VERTEX_FRAGMENT, 0, bytemuck::bytes_of(&push(n, fade, ci as f32)));
+                rp.set_vertex_buffer(0, r.buf.slice((n.qo + n.qt) as u64 * 4 * render::VERTEX_BYTES..));
+                rp.draw(0..4, 0..n.ns);
+                self.stats.shadow_draws += 1;
             }
         }
         // opaque G-buffer
@@ -991,7 +1089,11 @@ impl State {
                     Some(wgpu::RenderPassColorAttachment { view: &g.t.normal, resolve_target: None, ops: clear0 }),
                     Some(wgpu::RenderPassColorAttachment { view: &g.t.emis, resolve_target: None, ops: clear0 }),
                 ],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &g.t.depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &g.t.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
                 timestamp_writes: first_ts.take().map(ts_begin),
                 occlusion_query_set: None,
             });
@@ -1020,16 +1122,28 @@ impl State {
         }
         g.full_pass(&mut enc, "composite", &g.t.hdr, None, &g.post.composite, &g.t.bg_composite, None);
         // transparent: weighted blended OIT
-        let any_trans = draws.iter().any(|d| self.cache.nodes[d.1 as usize].qt > 0);
+        let any_trans = draws.iter().any(|d| self.cache.nodes[d.1 as usize].qt > 0 || self.cache.nodes[d.1 as usize].ns > 0);
         if any_trans {
             {
                 let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("oit"),
                     color_attachments: &[
-                        Some(wgpu::RenderPassColorAttachment { view: &g.t.accum, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
-                        Some(wgpu::RenderPassColorAttachment { view: &g.t.reveal, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store } }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &g.t.accum,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &g.t.reveal,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
+                        }),
                     ],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &g.t.depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &g.t.depth,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
@@ -1048,6 +1162,20 @@ impl State {
                     rp.draw_indexed(0..n.qt * 6, (n.qo * 4) as i32, 0..1);
                     self.stats.draws += 1;
                     self.stats.quads += n.qt as u64;
+                }
+                rp.set_pipeline(&g.splat);
+                let no_splats = std::env::var("DV_NO_SPLATS").is_ok();
+                for &(_, id, fade) in draws.iter().filter(|_| !no_splats) {
+                    let n = &self.cache.nodes[id as usize];
+                    let Some(r) = &self.resident[id as usize] else { continue };
+                    if n.ns == 0 {
+                        continue;
+                    }
+                    rp.set_push_constants(wgpu::ShaderStages::VERTEX_FRAGMENT, 0, bytemuck::bytes_of(&push(n, fade, 0.0)));
+                    rp.set_vertex_buffer(0, r.buf.slice((n.qo + n.qt) as u64 * 4 * render::VERTEX_BYTES..));
+                    rp.draw(0..4, 0..n.ns);
+                    self.stats.draws += 1;
+                    self.stats.splats += n.ns as u64;
                 }
             }
             g.full_pass(&mut enc, "oit resolve", &g.t.hdr, None, &g.post.resolve, &g.t.bg_resolve, None);
@@ -1080,7 +1208,13 @@ impl State {
             let bw = gw / 240.0;
             for (i, &ms) in self.history.iter().enumerate() {
                 let x = gx + gw - (n - i) as f32 * bw;
-                let c = if ms > 33.4 { [1.0, 0.2, 0.2, 0.9] } else if ms > 16.8 { [1.0, 0.8, 0.2, 0.9] } else { [0.3, 1.0, 0.4, 0.9] };
+                let c = if ms > 33.4 {
+                    [1.0, 0.2, 0.2, 0.9]
+                } else if ms > 16.8 {
+                    [1.0, 0.8, 0.2, 0.9]
+                } else {
+                    [0.3, 1.0, 0.4, 0.9]
+                };
                 rect(x, gy, x + bw, gy + (ms * ms_h).min(gh), c);
             }
             rect(gx, gy + 16.67 * ms_h, gx + gw, gy + 16.67 * ms_h + sc, [1.0, 1.0, 1.0, 0.6]);
@@ -1094,7 +1228,11 @@ impl State {
             g.queue.write_buffer(&g.overlay_buf, 0, bytemuck::cast_slice(&v));
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("overlay"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
@@ -1118,8 +1256,17 @@ impl State {
         let readback = shot.as_ref().map(|_| {
             let (w, h) = (g.config.width, g.config.height);
             let bpr = (w * 4).div_ceil(256) * 256;
-            let buf = g.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (bpr * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
-            enc.copy_texture_to_buffer(frame.texture.as_image_copy(), wgpu::ImageCopyBuffer { buffer: &buf, layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) } }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
+            let buf = g.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: (bpr * h) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            enc.copy_texture_to_buffer(
+                frame.texture.as_image_copy(),
+                wgpu::ImageCopyBuffer { buffer: &buf, layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) } },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
             (buf, w, h, bpr)
         });
         if let Some(i) = tslot {
@@ -1168,13 +1315,14 @@ impl State {
             h.sort_by(|a, b| a.total_cmp(b));
             let p = |q: f32| h[((h.len() - 1) as f32 * q) as usize];
             g.window.set_title(&format!(
-                "Dürer viewer | {:.1} ms (p50 {:.1}, p99 {:.1}), GPU {:.1} ms | {} draws, {:.1} M tris, shadows {} draws {:.1} M tris, {} fading | {:.0} MB resident, {} pending | ({:.0}, {:.0}, {:.0}) speed {:.0}{}{}",
+                "Dürer viewer | {:.1} ms (p50 {:.1}, p99 {:.1}), GPU {:.1} ms | {} draws, {:.1} M tris, {:.2} M splats, shadows {} draws {:.1} M tris, {} fading | {:.0} MB resident, {} pending | ({:.0}, {:.0}, {:.0}) speed {:.0}{}{}",
                 self.stats.dt_ms,
                 p(0.5),
                 p(0.99),
                 self.stats.gpu_ms,
                 self.stats.draws,
                 self.stats.quads as f64 * 2.0 / 1e6,
+                self.stats.splats as f64 / 1e6,
                 self.stats.shadow_draws,
                 self.stats.shadow_quads as f64 * 2.0 / 1e6,
                 self.stats.fading,
@@ -1185,7 +1333,7 @@ impl State {
                 self.cam.pos[2],
                 self.cam.speed,
                 if self.debug { " | LOD tint" } else { "" },
-                format!(" | fx{}{}{}", if self.fx_shadows { " shadows" } else { "" }, if self.fx_ao { " ao" } else { "" }, if self.fx_bloom { " bloom" } else { "" })
+                format_args!(" | fx{}{}{}", if self.fx_shadows { " shadows" } else { "" }, if self.fx_ao { " ao" } else { "" }, if self.fx_bloom { " bloom" } else { "" })
             ));
         }
         Ok(())
@@ -1234,12 +1382,13 @@ impl State {
                 "cpu_ms_mean": avg(&|s| s.cpu_ms as f64), "cpu_ms_max": maxv(&|s| s.cpu_ms as f64),
                 "draws_mean": avg(&|s| s.draws as f64), "draws_max": maxv(&|s| s.draws as f64),
                 "mtris_mean": avg(&|s| s.quads as f64 * 2e-6), "mtris_max": maxv(&|s| s.quads as f64 * 2e-6),
+                "msplats_mean": avg(&|s| s.splats as f64 * 1e-6), "msplats_max": maxv(&|s| s.splats as f64 * 1e-6),
                 "upload_mb_total": fr.iter().map(|s| s.uploaded_mb as f64).sum::<f64>(), "upload_ms_max": maxv(&|s| s.upload_ms as f64),
                 "pending_max": maxv(&|s| s.pending as f64), "resident_mb_max": maxv(&|s| s.resident_mb as f64),
                 "level_mix_mean": (0..9).map(|l| avg(&|s| s.level_mix[l] as f64)).collect::<Vec<_>>(),
             });
             println!(
-                "  {name:5} {:5} frames  {:6.1} fps  mean {:5.2} ms  p50 {:5.2}  p95 {:5.2}  p99 {:5.2}  max {:6.2}  >16.7ms {:4}  >33ms {:3}  | GPU mean {:5.2} p99 {:5.2} max {:5.2} | CPU work mean {:4.2} max {:5.2} | cost>16.7 {} | draws {:5.0}  {:5.1} M tris  upload {:6.0} MB",
+                "  {name:5} {:5} frames  {:6.1} fps  mean {:5.2} ms  p50 {:5.2}  p95 {:5.2}  p99 {:5.2}  max {:6.2}  >16.7ms {:4}  >33ms {:3}  | GPU mean {:5.2} p99 {:5.2} max {:5.2} | CPU work mean {:4.2} max {:5.2} | cost>16.7 {} | draws {:5.0}  {:5.1} M tris  {:5.2} M splats  upload {:6.0} MB",
                 dt.len(),
                 1000.0 / mean,
                 mean,
@@ -1257,6 +1406,7 @@ impl State {
                 seg["cost_over_16_7ms"],
                 seg["draws_mean"].as_f64().unwrap_or(0.0),
                 seg["mtris_mean"].as_f64().unwrap_or(0.0),
+                seg["msplats_mean"].as_f64().unwrap_or(0.0),
                 seg["upload_mb_total"].as_f64().unwrap_or(0.0)
             );
             report["segments"][name] = seg;
@@ -1324,6 +1474,8 @@ impl ApplicationHandler for App {
                     el.exit();
                 }
             }
+            // scripted runs (screenshot / bench) ignore input, so they are reproducible
+            WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } if s.args.screenshot.is_some() || s.bench.is_some() => {}
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(k) = event.physical_key {
                     if event.state == ElementState::Pressed {
@@ -1359,7 +1511,14 @@ impl ApplicationHandler for App {
                                     }
                                     s.last_w = Some(now);
                                 }
-                                KeyCode::KeyP => println!("--pos {:.1},{:.1},{:.1} --look {:.1},{:.1}", s.cam.pos[0], s.cam.pos[1], s.cam.pos[2], s.cam.yaw.to_degrees(), s.cam.pitch.to_degrees()),
+                                KeyCode::KeyP => println!(
+                                    "--pos {:.1},{:.1},{:.1} --look {:.1},{:.1}",
+                                    s.cam.pos[0],
+                                    s.cam.pos[1],
+                                    s.cam.pos[2],
+                                    s.cam.yaw.to_degrees(),
+                                    s.cam.pitch.to_degrees()
+                                ),
                                 KeyCode::KeyV => {
                                     s.args.vsync = !s.args.vsync;
                                     s.gpu.config.present_mode = if s.args.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
@@ -1395,7 +1554,7 @@ impl ApplicationHandler for App {
     fn device_event(&mut self, _el: &ActiveEventLoop, _id: winit::event::DeviceId, event: DeviceEvent) {
         let Some(s) = self.state.as_mut() else { return };
         if let DeviceEvent::MouseMotion { delta } = event {
-            if (s.looking || s.grabbed) && s.bench.is_none() {
+            if (s.looking || s.grabbed) && s.bench.is_none() && s.args.screenshot.is_none() {
                 s.cam.yaw += delta.0 as f32 * 0.003;
                 s.cam.pitch = (s.cam.pitch - delta.1 as f32 * 0.003).clamp(-1.55, 1.55);
             }

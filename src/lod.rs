@@ -4,6 +4,7 @@
 //!   * filled ("structural" blocks with at least one full side, plus fluids) >= 3/8 of the cell,
 //!   * solid vs fluid by majority,
 //!   * representative block = most common block of the topmost solid layer (grass stays grass).
+//!
 //! Faces use the representative's materials per direction (logs keep bark sides / ring tops),
 //! with biome tints and emission resolved like the full mesh, one texture tile per original block
 //! (UVs scaled by f, repeat-wrapped), culled against opaque coarse neighbours and coarse cave
@@ -102,7 +103,7 @@ pub struct LodCtx<'a> {
 }
 
 impl<'a> LodCtx<'a> {
-    #[allow(dead_code)] // tests; the exporter uses new_excluding
+    #[cfg(test)] // tests; the exporter uses new_excluding
     pub fn new(tile: &Tile, baked: &[Baked], mats: &Materials, lm: &'a [Option<LodMats>], keys: &[String]) -> Self {
         Self::new_excluding(tile, baked, mats, lm, keys, None)
     }
@@ -281,14 +282,39 @@ pub fn unit_face(d: Dir) -> ([[f32; 3]; 4], [[f32; 2]; 4]) {
 
 /// LOD mesh of one chunk at factor `f`.
 #[allow(clippy::too_many_arguments)]
-pub fn mesh_chunk_lod(tile: &Tile, baked: &[Baked], ctx: &LodCtx, cx: i32, cz: i32, f: i32, clip: Option<Clip>, cave_cull: bool, closed: bool, tints: Option<&TintCtx>) -> BTreeMap<u32, MeshBuf> {
+#[cfg(test)] // tests; the exporter calls mesh_chunk_lod_dropped
+pub fn mesh_chunk_lod(
+    tile: &Tile,
+    baked: &[Baked],
+    ctx: &LodCtx,
+    cx: i32,
+    cz: i32,
+    f: i32,
+    clip: Option<Clip>,
+    cave_cull: bool,
+    closed: bool,
+    tints: Option<&TintCtx>,
+) -> BTreeMap<u32, MeshBuf> {
     mesh_chunk_lod_cells(tile, baked, ctx, cx, cz, f, clip, cave_cull, closed, tints, false).0
 }
 
 /// Like `mesh_chunk_lod`, optionally also returning the coarse cells of the chunk (viewer cache:
 /// the base of the coarser hierarchy). Cells: (world y of cell 0, cells indexed (y * n + z) * n + x).
 #[allow(clippy::too_many_arguments)]
-pub fn mesh_chunk_lod_cells(tile: &Tile, baked: &[Baked], ctx: &LodCtx, cx: i32, cz: i32, f: i32, clip: Option<Clip>, cave_cull: bool, closed: bool, tints: Option<&TintCtx>, want_cells: bool) -> (BTreeMap<u32, MeshBuf>, Option<(i32, Vec<crate::vcache::VCell>)>) {
+#[cfg(test)]
+pub fn mesh_chunk_lod_cells(
+    tile: &Tile,
+    baked: &[Baked],
+    ctx: &LodCtx,
+    cx: i32,
+    cz: i32,
+    f: i32,
+    clip: Option<Clip>,
+    cave_cull: bool,
+    closed: bool,
+    tints: Option<&TintCtx>,
+    want_cells: bool,
+) -> (BTreeMap<u32, MeshBuf>, Option<(i32, Vec<crate::vcache::VCell>)>) {
     let (m, c, _) = mesh_chunk_lod_dropped(tile, baked, ctx, cx, cz, f, clip, cave_cull, closed, tints, want_cells);
     (m, c)
 }
@@ -296,7 +322,19 @@ pub fn mesh_chunk_lod_cells(tile: &Tile, baked: &[Baked], ctx: &LodCtx, cx: i32,
 /// Like `mesh_chunk_lod_cells`, also returning the world origins of the chunk's *dropped* cells:
 /// air cells that contain solid blocks the coarse mesh loses (see `Coarse::dropped`).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub fn mesh_chunk_lod_dropped(tile: &Tile, baked: &[Baked], ctx: &LodCtx, cx: i32, cz: i32, f: i32, clip: Option<Clip>, cave_cull: bool, closed: bool, tints: Option<&TintCtx>, want_cells: bool) -> (BTreeMap<u32, MeshBuf>, Option<(i32, Vec<crate::vcache::VCell>)>, Vec<[i32; 3]>) {
+pub fn mesh_chunk_lod_dropped(
+    tile: &Tile,
+    baked: &[Baked],
+    ctx: &LodCtx,
+    cx: i32,
+    cz: i32,
+    f: i32,
+    clip: Option<Clip>,
+    cave_cull: bool,
+    closed: bool,
+    tints: Option<&TintCtx>,
+    want_cells: bool,
+) -> (BTreeMap<u32, MeshBuf>, Option<(i32, Vec<crate::vcache::VCell>)>, Vec<[i32; 3]>) {
     let n = 16 / f;
     let ny = (tile.height as i32 + f - 1) / f;
     // coarse grid with a one-cell margin for neighbour lookups
@@ -585,7 +623,8 @@ mod tests {
         }
         t.mark_all_visible();
         for f in FACTORS {
-            let out = mesh_chunk_lod(&t, &baked, &LodCtx::new(&t, &baked, &m, &lm, &(0..baked.len()).map(|i| i.to_string()).collect::<Vec<_>>()), 0, 0, f, None, false, false, None);
+            let out =
+                mesh_chunk_lod(&t, &baked, &LodCtx::new(&t, &baked, &m, &lm, &(0..baked.len()).map(|i| i.to_string()).collect::<Vec<_>>()), 0, 0, f, None, false, false, None);
             let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
             for b in out.values() {
                 let (a, c) = b.extent();
@@ -612,7 +651,10 @@ mod tests {
         let i = t.idx(3, 3, 3);
         t.blocks[i] = 1;
         t.mark_all_visible();
-        assert_eq!(quads(&mesh_chunk_lod(&t, &baked, &LodCtx::new(&t, &baked, &m, &lm, &(0..baked.len()).map(|i| i.to_string()).collect::<Vec<_>>()), 0, 0, 2, None, false, false, None)), 0);
+        assert_eq!(
+            quads(&mesh_chunk_lod(&t, &baked, &LodCtx::new(&t, &baked, &m, &lm, &(0..baked.len()).map(|i| i.to_string()).collect::<Vec<_>>()), 0, 0, 2, None, false, false, None)),
+            0
+        );
         // solid 16^3 chunk clipped to x 0..4 (not aligned to f = 8): geometry clamped to the clip
         for y in 0..16 {
             for z in 0..16 {
@@ -623,7 +665,8 @@ mod tests {
             }
         }
         let clip = Clip { x1: 0, z1: 0, x2: 4, z2: 15 };
-        let out = mesh_chunk_lod(&t, &baked, &LodCtx::new(&t, &baked, &m, &lm, &(0..baked.len()).map(|i| i.to_string()).collect::<Vec<_>>()), 0, 0, 8, Some(clip), false, true, None);
+        let out =
+            mesh_chunk_lod(&t, &baked, &LodCtx::new(&t, &baked, &m, &lm, &(0..baked.len()).map(|i| i.to_string()).collect::<Vec<_>>()), 0, 0, 8, Some(clip), false, true, None);
         let (lo, hi) = out[&1].extent();
         assert_eq!((lo[0], hi[0], lo[2], hi[2]), (0.0, 5.0, 0.0, 16.0));
     }

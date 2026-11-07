@@ -13,8 +13,8 @@
 //!   exported once as prototypes (UsdGeomPointInstancer) instead of merged into chunk meshes.
 
 use crate::assets::{split_id, Assets};
-use crate::registry::BlockState;
 use crate::biome::{default_color, tint_of, Tint, TintKind};
+use crate::registry::BlockState;
 use crate::textures::{Layer, MatKind, Materials};
 use anyhow::Result;
 use serde_json::Value;
@@ -335,11 +335,7 @@ impl<'a> Baker<'a> {
             }
             cur = j.get("parent").and_then(Value::as_str).map(norm_id);
         }
-        let r = if depth == 1 && textures.is_empty() && elements.is_none() {
-            None
-        } else {
-            Some(Rc::new(ResolvedModel { textures, elements: elements.unwrap_or_default() }))
-        };
+        let r = if depth == 1 && textures.is_empty() && elements.is_none() { None } else { Some(Rc::new(ResolvedModel { textures, elements: elements.unwrap_or_default() })) };
         self.models.insert(id.to_string(), r.clone());
         r
     }
@@ -391,8 +387,15 @@ impl<'a> Baker<'a> {
         let name_id = self.name_id(&s.name);
         let fluid = Self::fluid_of(s);
         let fluid_mat = match (fluid, self.flat) {
-            (Fluid::Water, false) => self.mats.get(self.assets, &[Layer { tex: "minecraft:block/water_still".into(), tint: Some(default_color(TintKind::Water)) }], Some(MatKind::Water))?,
-            (Fluid::Lava, false) => self.mats.get_emit(self.assets, &[Layer { tex: "minecraft:block/lava_still".into(), tint: None }], Some(MatKind::Lava), self.emission.then_some(crate::light::Emit { mode: crate::light::EmitMode::Full, level: 15 }))?,
+            (Fluid::Water, false) => {
+                self.mats.get(self.assets, &[Layer { tex: "minecraft:block/water_still".into(), tint: Some(default_color(TintKind::Water)) }], Some(MatKind::Water))?
+            }
+            (Fluid::Lava, false) => self.mats.get_emit(
+                self.assets,
+                &[Layer { tex: "minecraft:block/lava_still".into(), tint: None }],
+                Some(MatKind::Lava),
+                self.emission.then_some(crate::light::Emit { mode: crate::light::EmitMode::Full, level: 15 }),
+            )?,
             (Fluid::Water, true) => self.mats.flat("water", [0.25, 0.46, 0.89], MatKind::Water),
             (Fluid::Lava, true) => self.mats.flat("lava", [0.85, 0.4, 0.1], MatKind::Lava),
             _ => 0,
@@ -487,8 +490,7 @@ impl<'a> Baker<'a> {
         let full_geom: [bool; 6] = std::array::from_fn(|i| cov_geom[i].iter().all(|&c| c));
         let full_opaque: [bool; 6] = std::array::from_fn(|i| cov_opaque[i].iter().all(|&c| c));
         let opaque = full_opaque.iter().all(|&b| b);
-        let self_cull = !opaque
-            && (short.contains("glass") && !short.contains("pane") || short.ends_with("ice") || short == "slime_block" || short == "honey_block");
+        let self_cull = !opaque && (short.contains("glass") && !short.contains("pane") || short.ends_with("ice") || short == "slime_block" || short == "honey_block");
         let no_geometry = quads.is_empty() && fluid == Fluid::None && !INVISIBLE.contains(&short.as_str());
         let fluid_tint = (fluid == Fluid::Water && !self.flat).then(|| (self.template(vec![("minecraft:block/water_still".into(), true)], Some(MatKind::Water)), TintKind::Water));
         let mut tint_tpls: Vec<(u32, TintKind)> = quads.iter().filter_map(|q| q.tint).chain(fluid_tint).collect();
@@ -504,7 +506,21 @@ impl<'a> Baker<'a> {
             v.sort();
             v.dedup();
         }
-        Ok(Baked { quads, full_opaque, full_geom, opaque, fluid, fluid_mat, self_cull, name_id, no_geometry, side_faces, join_same: !short.contains("leaves"), tint_tpls, fluid_tint })
+        Ok(Baked {
+            quads,
+            full_opaque,
+            full_geom,
+            opaque,
+            fluid,
+            fluid_mat,
+            self_cull,
+            name_id,
+            no_geometry,
+            side_faces,
+            join_same: !short.contains("leaves"),
+            tint_tpls,
+            fluid_tint,
+        })
     }
 
     fn bake_model(&mut self, a: &Applied, state: &BlockState, out: &mut Vec<Option<Quad>>) -> Result<()> {
@@ -583,7 +599,19 @@ impl<'a> Baker<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn make_quad(&self, dir: Dir, from: [f32; 3], to: [f32; 3], uv: [f32; 4], rot: i32, mat: u32, cull: Option<Dir>, erot: Option<&Value>, vx: i32, vy: i32) -> Result<Option<Quad>> {
+    fn make_quad(
+        &self,
+        dir: Dir,
+        from: [f32; 3],
+        to: [f32; 3],
+        uv: [f32; 4],
+        rot: i32,
+        mat: u32,
+        cull: Option<Dir>,
+        erot: Option<&Value>,
+        vx: i32,
+        vy: i32,
+    ) -> Result<Option<Quad>> {
         let corners = face_corners(dir, from, to);
         let uvl = [[uv[0], uv[1]], [uv[0], uv[3]], [uv[2], uv[3]], [uv[2], uv[1]]];
         let shift = (rot.rem_euclid(360) / 90) as usize;

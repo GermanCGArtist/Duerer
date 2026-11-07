@@ -5,7 +5,6 @@ use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 
 pub struct WorldInfo {
-    pub root: PathBuf,
     pub version_name: Option<String>,
     pub data_version: Option<i32>,
     pub level_name: Option<String>,
@@ -21,7 +20,7 @@ pub fn read_world_info(root: &Path) -> Result<WorldInfo> {
     let version_name = data.and_then(|d| d.get("Version")).and_then(|v| v.get("Name")).and_then(Tag::as_str).map(String::from);
     let data_version = data.and_then(|d| d.get("DataVersion")).and_then(Tag::as_i32);
     let level_name = data.and_then(|d| d.get("LevelName")).and_then(Tag::as_str).map(String::from);
-    Ok(WorldInfo { root: root.to_path_buf(), version_name, data_version, level_name })
+    Ok(WorldInfo { version_name, data_version, level_name })
 }
 
 /// Normalise "overworld", "nether", "minecraft:the_end", "mymod:foo" into (namespace, id).

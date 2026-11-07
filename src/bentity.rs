@@ -143,7 +143,11 @@ pub fn extras(s: &BlockState, tag: &Tag, font: Option<&Font>, stats: &mut Stats)
                         let e1 = [pos[1][0] - pos[0][0], pos[1][1] - pos[0][1], pos[1][2] - pos[0][2]];
                         let e2 = [pos[3][0] - pos[0][0], pos[3][1] - pos[0][1], pos[3][2] - pos[0][2]];
                         let nrm = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
-                        let q = if nrm[0] * facing[0] + nrm[1] * facing[1] + nrm[2] * facing[2] < 0.0 { ([pos[0], pos[3], pos[2], pos[1]], [st[0], st[3], st[2], st[1]]) } else { (pos, st) };
+                        let q = if nrm[0] * facing[0] + nrm[1] * facing[1] + nrm[2] * facing[2] < 0.0 {
+                            ([pos[0], pos[3], pos[2], pos[1]], [st[0], st[3], st[2], st[1]])
+                        } else {
+                            (pos, st)
+                        };
                         let layers = vec![Layer { tex: g.tex.clone(), tint: Some(rgb) }];
                         match by_tex.iter_mut().find(|e| e.layers == layers) {
                             Some(e) => e.quads.push(q),

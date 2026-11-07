@@ -8,6 +8,7 @@
 //!   * its corners are exactly the 4 corners of the unit square in the other two axes,
 //!   * its UV map is affine with integer origin and a unit integer basis (|det| = 1),
 //!     i.e. one whole texture per cell, possibly rotated or mirrored.
+//!
 //! Merging never crosses chunk borders (each chunk layer stays independent).
 //!
 //! T-junctions: merged rectangles meet smaller faces at vertices that are not shared. All
@@ -112,7 +113,7 @@ impl Greedy {
         let mut emitted = 0;
         // Fast hash map while collecting; sorted here so the output stays deterministic.
         let mut buckets: Vec<_> = self.buckets.into_iter().collect();
-        buckets.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        buckets.sort_unstable_by_key(|a| a.0);
         for ((mat, mi, ck), cells) in buckets {
             let (a0, a1) = (cells.iter().map(|c| c.0).min().unwrap(), cells.iter().map(|c| c.0).max().unwrap());
             let (b0, b1) = (cells.iter().map(|c| c.1).min().unwrap(), cells.iter().map(|c| c.1).max().unwrap());

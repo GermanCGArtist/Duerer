@@ -283,13 +283,13 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
             for name in &reg.biome_names()[biome_colors.len()..] {
                 biome_colors.push(crate::biome::biome_colors(&assets, &color_maps, name));
             }
-            let needed = to_mesh
-                .par_iter()
-                .map(|c| collect_tints(&tile, &baked, c.cx, c.cz, o.region, &biome_colors, o.biome_blend, o.tint_step))
-                .reduce(std::collections::HashSet::new, |mut a, b| {
+            let needed = to_mesh.par_iter().map(|c| collect_tints(&tile, &baked, c.cx, c.cz, o.region, &biome_colors, o.biome_blend, o.tint_step)).reduce(
+                std::collections::HashSet::new,
+                |mut a, b| {
                     a.extend(b);
                     a
-                });
+                },
+            );
             let mut needed: Vec<_> = needed.into_iter().filter(|k| !tint_map.contains_key(k)).collect();
             needed.sort();
             for (tpl, col) in needed {
@@ -311,7 +311,9 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                     let mut st = crate::bentity::Stats { glyphs: 0, missing: 0 };
                     let mut v = Vec::new();
                     for t in &c.block_entity_tags {
-                        let (Some(x), Some(y), Some(z)) = (t.get("x").and_then(|v| v.as_i32()), t.get("y").and_then(|v| v.as_i32()), t.get("z").and_then(|v| v.as_i32())) else { continue };
+                        let (Some(x), Some(y), Some(z)) = (t.get("x").and_then(|v| v.as_i32()), t.get("y").and_then(|v| v.as_i32()), t.get("z").and_then(|v| v.as_i32())) else {
+                            continue;
+                        };
                         if let crate::mesh::Cell::Block(id, _) = tile.cell(x, y, z) {
                             let ex = crate::bentity::extras(&states[id as usize], t, font.as_ref(), &mut st);
                             if !ex.is_empty() {
@@ -384,7 +386,8 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                     crate::lod::FACTORS
                         .iter()
                         .map(|&f| {
-                            let (m, c8, dr) = crate::lod::mesh_chunk_lod_dropped(&tile, &baked, lod_ctx.as_ref().unwrap(), c.cx, c.cz, f, clip, cave, closed, tints, want_cells && f == 8);
+                            let (m, c8, dr) =
+                                crate::lod::mesh_chunk_lod_dropped(&tile, &baked, lod_ctx.as_ref().unwrap(), c.cx, c.cz, f, clip, cave, closed, tints, want_cells && f == 8);
                             if c8.is_some() {
                                 cells = c8;
                             }
@@ -445,6 +448,11 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                     if let (Some(w), Some((my, cs))) = (vw.as_mut(), cells) {
                         w.add_chunk_cells(cx, cz, my, &cs);
                     }
+                    if let (Some(w), Some(l)) = (vw.as_mut(), lods.as_ref()) {
+                        if let Some(s3) = l.2.get(2) {
+                            w.add_chunk_splats(cx, cz, s3);
+                        }
+                    }
                     if let Some(l) = lods {
                         for (i, sp) in l.2.iter().enumerate() {
                             splat_counts[i] += sp.len();
@@ -493,7 +501,18 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                                             (m, [((c.0 - tx * usd::TILE) * 16) as f32, 0.0, ((c.1 - tz * usd::TILE) * 16) as f32])
                                         })
                                         .collect();
-                                    crate::vcache::encode(lv, *tx, *tz, &parts, mats_list)
+                                    // detail splats of levels 1..3 (none at level 0 or without --lod-splats)
+                                    let sparts: Vec<(&crate::splat::Splats, [f32; 3])> = if lv == 0 {
+                                        Vec::new()
+                                    } else {
+                                        idx.iter()
+                                            .filter_map(|&i| {
+                                                let c = &outs[i];
+                                                c.5 .2.get(lv as usize - 1).map(|s| (s, [((c.0 - tx * usd::TILE) * 16) as f32, 0.0, ((c.1 - tz * usd::TILE) * 16) as f32]))
+                                            })
+                                            .collect()
+                                    };
+                                    crate::vcache::encode(lv, *tx, *tz, &parts, &sparts, mats_list)
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -587,37 +606,37 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         None => serde_json::Value::Null,
     };
     if usd_out {
-    total_bytes += usd::write_materials(&o.out.join("materials.usda"), &mats.list, o.water_opacity, o.lod)?;
-    total_bytes += usd::write_cycles_materials(&o.out.join("materials_cycles.usda"), &mats.list, o.water_opacity)?;
-    {
-        // Sun + sky (UsdLux) so viewers do not fall back to a flat camera headlight. UsdLux units:
-        // Hydra delegates scale DistantLight intensity by ~4 and other lights by pi (hdCycles light.cpp),
-        // so sun 1.0 / sky 0.25 match the Blender script's sun 3.5 / background 0.8.
-        let lights = "#usda 1.0\n(\n    defaultPrim = \"World\"\n    metersPerUnit = 1\n    upAxis = \"Y\"\n)\n\nover \"World\"\n{\n    def Scope \"Lights\"\n    {\n        def DistantLight \"Sun\"\n        {\n            float inputs:angle = 1\n            color3f inputs:color = (1, 0.96, 0.9)\n            float inputs:intensity = 1\n            float3 xformOp:rotateXYZ = (-50, 35, 0)\n            uniform token[] xformOpOrder = [\"xformOp:rotateXYZ\"]\n        }\n\n        def DomeLight \"Sky\"\n        {\n            float inputs:intensity = 0.25\n            asset inputs:texture:file = @./textures/sky.png@\n            token inputs:texture:format = \"latlong\"\n        }\n    }\n}\n";
-        // Sky gradient as a lat-long environment texture: Storm needs a texture on a DomeLight
-        // (else it warns every frame), and both Storm and Cycles light from it.
-        let (w, h) = (128u32, 64u32);
-        let sky = image::RgbImage::from_fn(w, h, |_, y| {
-            let v = y as f32 / (h - 1) as f32; // 0 = zenith, 0.5 = horizon, 1 = nadir
-            let mix = |a: [f32; 3], b: [f32; 3], t: f32| [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t.clamp(0.0, 1.0));
-            let c = if v < 0.5 { mix([0.35, 0.55, 0.92], [0.78, 0.86, 0.97], v / 0.5) } else { mix([0.62, 0.62, 0.60], [0.30, 0.29, 0.27], (v - 0.5) / 0.5) };
-            image::Rgb(c.map(|x| (x * 255.0).round() as u8))
-        });
-        sky.save(o.out.join("textures").join("sky.png"))?;
-        std::fs::write(o.out.join("lights.usda"), lights)?;
-        total_bytes += lights.len() as u64;
-        let mut w = String::from("#usda 1.0\n(\n    defaultPrim = \"World\"\n    metersPerUnit = 1\n    upAxis = \"Y\"\n    doc = \"Open this instead of world.usda in renderers that use the Cycles Hydra delegate (native Cycles materials, sun + sky).\"\n    subLayers = [\n        @./lights.usda@,\n        @./materials_cycles.usda@,\n        @./world.usda@\n    ]\n)\n");
-        w.push('\n');
-        std::fs::write(o.out.join("world_cycles.usda"), &w)?;
-        total_bytes += w.len() as u64;
-    }
-    let mut root_refs = vec!["./materials.usda".to_string()];
-    // LOD exports: the static LOD choice lives in the region layers (overs inside each tile prim;
-    // a root sublayer listing every chunk would be ~400 MB of text for a whole world).
-    let sublayers = String::new();
-    root_refs.extend(region_layers.iter().cloned());
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let custom = format!(
+        total_bytes += usd::write_materials(&o.out.join("materials.usda"), &mats.list, o.water_opacity, o.lod)?;
+        total_bytes += usd::write_cycles_materials(&o.out.join("materials_cycles.usda"), &mats.list, o.water_opacity)?;
+        {
+            // Sun + sky (UsdLux) so viewers do not fall back to a flat camera headlight. UsdLux units:
+            // Hydra delegates scale DistantLight intensity by ~4 and other lights by pi (hdCycles light.cpp),
+            // so sun 1.0 / sky 0.25 match the Blender script's sun 3.5 / background 0.8.
+            let lights = "#usda 1.0\n(\n    defaultPrim = \"World\"\n    metersPerUnit = 1\n    upAxis = \"Y\"\n)\n\nover \"World\"\n{\n    def Scope \"Lights\"\n    {\n        def DistantLight \"Sun\"\n        {\n            float inputs:angle = 1\n            color3f inputs:color = (1, 0.96, 0.9)\n            float inputs:intensity = 1\n            float3 xformOp:rotateXYZ = (-50, 35, 0)\n            uniform token[] xformOpOrder = [\"xformOp:rotateXYZ\"]\n        }\n\n        def DomeLight \"Sky\"\n        {\n            float inputs:intensity = 0.25\n            asset inputs:texture:file = @./textures/sky.png@\n            token inputs:texture:format = \"latlong\"\n        }\n    }\n}\n";
+            // Sky gradient as a lat-long environment texture: Storm needs a texture on a DomeLight
+            // (else it warns every frame), and both Storm and Cycles light from it.
+            let (w, h) = (128u32, 64u32);
+            let sky = image::RgbImage::from_fn(w, h, |_, y| {
+                let v = y as f32 / (h - 1) as f32; // 0 = zenith, 0.5 = horizon, 1 = nadir
+                let mix = |a: [f32; 3], b: [f32; 3], t: f32| [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t.clamp(0.0, 1.0));
+                let c = if v < 0.5 { mix([0.35, 0.55, 0.92], [0.78, 0.86, 0.97], v / 0.5) } else { mix([0.62, 0.62, 0.60], [0.30, 0.29, 0.27], (v - 0.5) / 0.5) };
+                image::Rgb(c.map(|x| (x * 255.0).round() as u8))
+            });
+            sky.save(o.out.join("textures").join("sky.png"))?;
+            std::fs::write(o.out.join("lights.usda"), lights)?;
+            total_bytes += lights.len() as u64;
+            let mut w = String::from("#usda 1.0\n(\n    defaultPrim = \"World\"\n    metersPerUnit = 1\n    upAxis = \"Y\"\n    doc = \"Open this instead of world.usda in renderers that use the Cycles Hydra delegate (native Cycles materials, sun + sky).\"\n    subLayers = [\n        @./lights.usda@,\n        @./materials_cycles.usda@,\n        @./world.usda@\n    ]\n)\n");
+            w.push('\n');
+            std::fs::write(o.out.join("world_cycles.usda"), &w)?;
+            total_bytes += w.len() as u64;
+        }
+        let mut root_refs = vec!["./materials.usda".to_string()];
+        // LOD exports: the static LOD choice lives in the region layers (overs inside each tile prim;
+        // a root sublayer listing every chunk would be ~400 MB of text for a whole world).
+        let sublayers = String::new();
+        root_refs.extend(region_layers.iter().cloned());
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let custom = format!(
         "{sublayers}    customLayerData = {{\n        string duerer_version = \"{}\"\n        string minecraft_version = \"{}\"\n        int data_version = {}\n        string dimension = \"{}\"\n        string world = \"{}\"\n        string command = \"{}\"\n    }}\n    doc = \"Exported by Duerer. Y-up, 1 unit = 1 block = 1 m, Minecraft world coordinates.\"\n",
         env!("CARGO_PKG_VERSION"),
         esc(info.version_name.as_deref().unwrap_or("")),
@@ -626,11 +645,11 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         esc(&o.world.display().to_string()),
         esc(&o.command_line)
     );
-    if o.lod {
-        total_bytes += usd::write_streaming_world(&o.out.join("world.usda"), &custom, "./materials.usda", &region_keys, &overview_keys)?;
-    } else {
-        total_bytes += usd::write_ref_layer(&o.out.join("world.usda"), &root_refs, &custom)?;
-    }
+        if o.lod {
+            total_bytes += usd::write_streaming_world(&o.out.join("world.usda"), &custom, "./materials.usda", &region_keys, &overview_keys)?;
+        } else {
+            total_bytes += usd::write_ref_layer(&o.out.join("world.usda"), &root_refs, &custom)?;
+        }
     }
     let tex_bytes: u64 = std::fs::read_dir(o.out.join("textures"))?.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum();
 

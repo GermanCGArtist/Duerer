@@ -1,3 +1,13 @@
+// House style for dense geometry / GPU code: index loops over parallel arrays, wide helper
+// signatures and tuple types are deliberate; clippy's alternatives are not clearer here.
+#![allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::needless_range_loop,
+    clippy::field_reassign_with_default,
+    clippy::large_enum_variant,
+    clippy::chunks_exact_to_as_chunks
+)]
 #![recursion_limit = "256"]
 //! Dürer – Minecraft Java (1.18+) → OpenUSD exporter.
 
@@ -160,11 +170,37 @@ fn main() -> Result<()> {
                 println!("client jar:   {}", world::find_client_jar(&v).map(|p| p.display().to_string()).unwrap_or("not found".into()));
             }
         }
-        Cmd::Export { world, out, resourcepacks, region, dimension, threads, client_jar, no_textures, no_cave_cull, open_edges, water_opacity, format, no_greedy, no_biome_tint, biome_blend, tint_step, light_strength, no_emission, lod, lod_center, lod_distances, no_wall_seeds, texture_scale, viewer_cache, cache_only, lod_splats, no_pbr, pbr_emission } => {
+        Cmd::Export {
+            world,
+            out,
+            resourcepacks,
+            region,
+            dimension,
+            threads,
+            client_jar,
+            no_textures,
+            no_cave_cull,
+            open_edges,
+            water_opacity,
+            format,
+            no_greedy,
+            no_biome_tint,
+            biome_blend,
+            tint_step,
+            light_strength,
+            no_emission,
+            lod,
+            lod_center,
+            lod_distances,
+            no_wall_seeds,
+            texture_scale,
+            viewer_cache,
+            cache_only,
+            lod_splats,
+            no_pbr,
+            pbr_emission,
+        } => {
             let viewer_cache = viewer_cache || cache_only;
-            if lod_splats && viewer_cache {
-                bail!("--lod-splats cannot be combined with --viewer-cache/--cache-only yet: the viewer does not render splats, so its coarse levels would lose trees and glass");
-            }
             let lod = lod || viewer_cache || lod_splats;
             if let Some(n) = threads {
                 rayon::ThreadPoolBuilder::new().num_threads(n).build_global()?;

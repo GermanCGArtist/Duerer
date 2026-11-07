@@ -250,7 +250,16 @@ mod data {
             d,
             &p,
             "propertyChildren",
-            toks(&["extent", "opacities", "orientations", "positions", "primvars:displayColor", "radiance:sphericalHarmonicsCoefficients", "radiance:sphericalHarmonicsDegree", "scales"]),
+            toks(&[
+                "extent",
+                "opacities",
+                "orientations",
+                "positions",
+                "primvars:displayColor",
+                "radiance:sphericalHarmonicsCoefficients",
+                "radiance:sphericalHarmonicsDegree",
+                "scales",
+            ]),
         );
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
         for (c, s) in g.pos.iter().zip(&g.scale) {
@@ -282,7 +291,18 @@ mod data {
         let mut api = ListOp::<Token>::default();
         api.prepended_items = vec![Token::from("MaterialBindingAPI")];
         set(d, &mpath, "apiSchemas", Value::TokenListOp(api));
-        let mut props = vec!["extent", "faceVertexCounts", "faceVertexIndices", "points", "primvars:normals", "primvars:normals:indices", "primvars:st", "primvars:st:indices", "primvars:displayColor", "subdivisionScheme"];
+        let mut props = vec![
+            "extent",
+            "faceVertexCounts",
+            "faceVertexIndices",
+            "points",
+            "primvars:normals",
+            "primvars:normals:indices",
+            "primvars:st",
+            "primvars:st:indices",
+            "primvars:displayColor",
+            "subdivisionScheme",
+        ];
         if binding.is_some() {
             props.push("material:binding");
         } else {
@@ -350,11 +370,10 @@ pub fn chunk_data(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
 /// `splats[i]`: Gaussian splats of coarse level i+1 (`variants[i + 1]`), written as `DetailSplats`.
 pub fn chunk_into(d: &mut openusd::sdf::Data, parent: &str, cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds, splats: &[crate::splat::Splats]) -> Result<()> {
     use data::*;
-    let mut d = d;
     let name = format!("c_{}_{}", prim_coord(cx), prim_coord(cz));
     let cpath = format!("{parent}/{name}");
     let c = sp(&cpath)?;
-    prim(&mut d, &c, "Xform");
+    prim(d, &c, "Xform");
     let mut cd: std::collections::HashMap<String, Value> = [("chunkX".to_string(), Value::Int(cx)), ("chunkZ".to_string(), Value::Int(cz))].into_iter().collect();
     if variants.len() > 1 {
         // bounding height of the chunk, so LOD tools need not read every mesh's extent
@@ -362,69 +381,79 @@ pub fn chunk_into(d: &mut openusd::sdf::Data, parent: &str, cx: i32, cz: i32, va
         cd.insert("yMin".to_string(), Value::Int(y0));
         cd.insert("yMax".to_string(), Value::Int(y1));
     }
-    set(&mut d, &c, "customData", Value::Dictionary(cd));
+    set(d, &c, "customData", Value::Dictionary(cd));
     // field order as in v0.1.7 (primChildren before propertyChildren) keeps non-LOD output byte-identical
     if variants.len() == 1 {
         let names: Vec<&str> = variants[0].1.iter().map(|(m, _)| m.name.as_str()).collect();
-        set(&mut d, &c, "primChildren", toks(&names));
+        set(d, &c, "primChildren", toks(&names));
     } else {
-        set(&mut d, &c, "primChildren", toks(&["Lod", "LodDistance"]));
+        set(d, &c, "primChildren", toks(&["Lod", "LodDistance"]));
     }
-    set(&mut d, &c, "propertyChildren", toks(&["xformOp:translate", "xformOpOrder"]));
-    attr(&mut d, &sp(&format!("{cpath}.xformOp:translate"))?, "double3", Value::Vec3d(Vec3d { x: (cx * 16) as f64, y: 0.0, z: (cz * 16) as f64 }), None, false);
-    attr(&mut d, &sp(&format!("{cpath}.xformOpOrder"))?, "token[]", toks(&["xformOp:translate"]), None, true);
+    set(d, &c, "propertyChildren", toks(&["xformOp:translate", "xformOpOrder"]));
+    attr(d, &sp(&format!("{cpath}.xformOp:translate"))?, "double3", Value::Vec3d(Vec3d { x: (cx * 16) as f64, y: 0.0, z: (cz * 16) as f64 }), None, false);
+    attr(d, &sp(&format!("{cpath}.xformOpOrder"))?, "token[]", toks(&["xformOp:translate"]), None, true);
 
     if variants.len() == 1 {
         for (mat, m) in &variants[0].1 {
-            mesh(&mut d, &format!("{cpath}/{}", mat.name), mat, m, Some("/World/Materials"))?;
+            mesh(d, &format!("{cpath}/{}", mat.name), mat, m, Some("/World/Materials"))?;
         }
     } else {
         // UsdLod: LOD root "Lod" whose children are the LOD items (index 0 = full detail),
         // plus a distance heuristic. Legacy renderers see only the visible default item.
         let lp = format!("{cpath}/Lod");
         let lpath = sp(&lp)?;
-        prim(&mut d, &lpath, "Xform");
+        prim(d, &lpath, "Xform");
         let mut api = ListOp::<Token>::default();
         api.prepended_items = vec![Token::from("LODRootAPI")];
-        set(&mut d, &lpath, "apiSchemas", Value::TokenListOp(api));
+        set(d, &lpath, "apiSchemas", Value::TokenListOp(api));
         let vnames: Vec<&str> = variants.iter().map(|v| v.0).collect();
-        set(&mut d, &lpath, "primChildren", toks(&vnames));
-        set(&mut d, &lpath, "propertyChildren", toks(&["lod:default:index", "lod:heuristics"]));
-        attr(&mut d, &sp(&format!("{lp}.lod:default:index"))?, "int", Value::Int(0), None, false);
+        set(d, &lpath, "primChildren", toks(&vnames));
+        set(d, &lpath, "propertyChildren", toks(&["lod:default:index", "lod:heuristics"]));
+        attr(d, &sp(&format!("{lp}.lod:default:index"))?, "int", Value::Int(0), None, false);
         let rel = sp(&format!("{lp}.lod:heuristics"))?;
         d.create_spec(rel.clone(), SpecType::Relationship);
-        set(&mut d, &rel, "targetPaths", Value::PathListOp(ListOp::explicit([sp(&format!("{cpath}/LodDistance"))?])));
-        set(&mut d, &rel, "variability", Value::Variability(Variability::Uniform));
+        set(d, &rel, "targetPaths", Value::PathListOp(ListOp::explicit([sp(&format!("{cpath}/LodDistance"))?])));
+        set(d, &rel, "variability", Value::Variability(Variability::Uniform));
         for (i, (vname, meshes)) in variants.iter().enumerate() {
             let ip = format!("{lp}/{vname}");
             let ipath = sp(&ip)?;
-            prim(&mut d, &ipath, "Xform");
+            prim(d, &ipath, "Xform");
             let sp_i = if i > 0 { splats.get(i - 1).filter(|s| !s.is_empty()) } else { None };
             if !meshes.is_empty() || sp_i.is_some() {
                 let mut names: Vec<&str> = meshes.iter().map(|(m, _)| m.name.as_str()).collect();
                 if sp_i.is_some() {
                     names.push("DetailSplats");
                 }
-                set(&mut d, &ipath, "primChildren", toks(&names));
+                set(d, &ipath, "primChildren", toks(&names));
             }
             if i > 0 {
-                set(&mut d, &ipath, "propertyChildren", toks(&["visibility"]));
-                attr(&mut d, &sp(&format!("{ip}.visibility"))?, "token", tok("invisible"), None, false);
+                set(d, &ipath, "propertyChildren", toks(&["visibility"]));
+                attr(d, &sp(&format!("{ip}.visibility"))?, "token", tok("invisible"), None, false);
             }
             for (mat, m) in meshes {
-                mesh(&mut d, &format!("{ip}/{}", mat.name), mat, m, None)?;
+                mesh(d, &format!("{ip}/{}", mat.name), mat, m, None)?;
             }
             if let Some(g) = sp_i {
-                splat_prim(&mut d, &format!("{ip}/DetailSplats"), g)?;
+                splat_prim(d, &format!("{ip}/DetailSplats"), g)?;
             }
         }
         let hp = format!("{cpath}/LodDistance");
         let hpath = sp(&hp)?;
-        prim(&mut d, &hpath, "LODDistanceHeuristic");
-        set(&mut d, &hpath, "propertyChildren", toks(&["center", "lod:domain", "thresholds"]));
-        attr(&mut d, &sp(&format!("{hp}.center"))?, "point3f", Value::Vec3f({ let c = lod_center(variants); Vec3f { x: c[0], y: c[1], z: c[2] } }), None, false);
-        attr(&mut d, &sp(&format!("{hp}.lod:domain"))?, "token", tok("imaging"), None, true);
-        attr(&mut d, &sp(&format!("{hp}.thresholds"))?, "float[]", Value::FloatVec(lod.to_vec()), None, true);
+        prim(d, &hpath, "LODDistanceHeuristic");
+        set(d, &hpath, "propertyChildren", toks(&["center", "lod:domain", "thresholds"]));
+        attr(
+            d,
+            &sp(&format!("{hp}.center"))?,
+            "point3f",
+            Value::Vec3f({
+                let c = lod_center(variants);
+                Vec3f { x: c[0], y: c[1], z: c[2] }
+            }),
+            None,
+            false,
+        );
+        attr(d, &sp(&format!("{hp}.lod:domain"))?, "token", tok("imaging"), None, true);
+        attr(d, &sp(&format!("{hp}.thresholds"))?, "float[]", Value::FloatVec(lod.to_vec()), None, true);
     }
     Ok(())
 }
@@ -450,7 +479,8 @@ fn mesh_text(s: &mut String, mat: &Material, m: &MeshBuf, binding: Option<&str>)
     s.push_str(" (\n                    interpolation = \"faceVarying\"\n                )\n                int[] primvars:st:indices = ");
     ints(s, m.sti.iter().copied());
     let c = mat.color;
-    let _ = write!(s, "\n                color3f[] primvars:displayColor = [({}, {}, {})] (\n                    interpolation = \"constant\"\n                )\n", c[0], c[1], c[2]);
+    let _ =
+        write!(s, "\n                color3f[] primvars:displayColor = [({}, {}, {})] (\n                    interpolation = \"constant\"\n                )\n", c[0], c[1], c[2]);
     s.push_str("                uniform token subdivisionScheme = \"none\"\n");
     if let Some(binding) = binding {
         let _ = writeln!(s, "                rel material:binding = <{binding}/{}>", mat.name);
@@ -481,7 +511,6 @@ pub fn chunk_text(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
             mesh_text(&mut s, mat, m, Some("/World/Materials"));
         }
     } else {
-
         let _ = write!(s, "\n            def Xform \"Lod\" (\n                prepend apiSchemas = [\"LODRootAPI\"]\n            )\n            {{\n                int lod:default:index = 0\n                rel lod:heuristics = </World/Chunks/{name}/LodDistance>\n");
         for (i, (vname, meshes)) in variants.iter().enumerate() {
             let _ = writeln!(s, "\n                def Xform \"{vname}\"\n                {{");
@@ -655,11 +684,21 @@ pub fn write_streaming_world(path: &Path, custom: &str, materials: &str, regions
     header(&mut s, custom);
     let _ = write!(s, "def Xform \"World\" (\n    prepend references = @{materials}@\n)\n{{\n    def Scope \"Regions\"\n    {{\n");
     for &(rx, rz) in regions {
-        let _ = write!(s, "        def Xform \"r_{}_{}\" (\n            prepend references = @./regions/r.{rx}.{rz}.usda@</World/Chunks>\n        )\n        {{\n        }}\n", prim_coord(rx), prim_coord(rz));
+        let _ = write!(
+            s,
+            "        def Xform \"r_{}_{}\" (\n            prepend references = @./regions/r.{rx}.{rz}.usda@</World/Chunks>\n        )\n        {{\n        }}\n",
+            prim_coord(rx),
+            prim_coord(rz)
+        );
     }
     s.push_str("    }\n\n    def Scope \"Overview\"\n    {\n        token visibility = \"invisible\"\n");
     for &(rx, rz) in overviews {
-        let _ = write!(s, "\n        def Xform \"r_{}_{}\" (\n            prepend references = @./overview/r.{rx}.{rz}.usdc@</World/Overview>\n        )\n        {{\n        }}\n", prim_coord(rx), prim_coord(rz));
+        let _ = write!(
+            s,
+            "\n        def Xform \"r_{}_{}\" (\n            prepend references = @./overview/r.{rx}.{rz}.usdc@</World/Overview>\n        )\n        {{\n        }}\n",
+            prim_coord(rx),
+            prim_coord(rz)
+        );
     }
     s.push_str("    }\n}\n");
     std::fs::write(path, &s)?;
@@ -672,7 +711,7 @@ pub fn write_ref_layer(path: &Path, refs: &[String], custom: &str) -> Result<u64
     header(&mut s, custom);
     s.push_str("def Xform \"World\" (\n    prepend references = [\n");
     for (i, r) in refs.iter().enumerate() {
-        let _ = write!(s, "        @{r}@{}\n", if i + 1 < refs.len() { "," } else { "" });
+        let _ = writeln!(s, "        @{r}@{}", if i + 1 < refs.len() { "," } else { "" });
     }
     s.push_str("    ]\n)\n{\n}\n");
     std::fs::write(path, &s)?;
@@ -702,9 +741,15 @@ fn write_cycles_network(s: &mut String, m: &Material, base: &str, water_opacity:
         MatKind::Translucent => (0.1, 1.5),
         _ => (0.9, 1.5),
     };
-    let _ = write!(s, "\n            def Shader \"CyclesBsdf\"\n            {{\n                uniform token info:id = \"cycles_principled_bsdf\"\n                float inputs:ior = {ior}\n");
+    let _ = write!(
+        s,
+        "\n            def Shader \"CyclesBsdf\"\n            {{\n                uniform token info:id = \"cycles_principled_bsdf\"\n                float inputs:ior = {ior}\n"
+    );
     if orm.is_some() {
-        let _ = writeln!(s, "                float inputs:roughness.connect = <{base}/CyclesORMSep.outputs:g>\n                float inputs:metallic.connect = <{base}/CyclesORMSep.outputs:b>");
+        let _ = writeln!(
+            s,
+            "                float inputs:roughness.connect = <{base}/CyclesORMSep.outputs:g>\n                float inputs:metallic.connect = <{base}/CyclesORMSep.outputs:b>"
+        );
     } else {
         let _ = writeln!(s, "                float inputs:roughness = {rough}");
     }
@@ -891,7 +936,18 @@ mod tests {
     use openusd::sdf::{AbstractData, LayerRegistry};
 
     fn mat(name: &str) -> Material {
-        Material { name: name.into(), file: None, kind: MatKind::Opaque, color: [0.25, 0.5, 0.123456], layers: vec![], force: None, emissive: None, coverage: 1.0, normal_map: None, orm_map: None }
+        Material {
+            name: name.into(),
+            file: None,
+            kind: MatKind::Opaque,
+            color: [0.25, 0.5, 0.123456],
+            layers: vec![],
+            force: None,
+            emissive: None,
+            coverage: 1.0,
+            normal_map: None,
+            orm_map: None,
+        }
     }
 
     /// Direct SdfData must equal what openusd parses from the text, and give identical crate bytes.
@@ -899,43 +955,47 @@ mod tests {
     fn direct_data_equals_parsed_text() {
         let mut a = MeshBuf::default();
         a.add([[0.0, 64.0, 0.0], [0.0, 63.0, 0.0], [1.0, 63.0, 0.0], [1.0, 64.0, 0.0]], [[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], [-0.0, 0.0, -1.0]);
-        a.add([[3.5, 1.25, 7.0], [0.1, -2.0, 0.333], [1e-7, 2.0, 15.9999], [16.0, 300.0, -0.0]], [[0.0625, 2.0], [-0.0, 0.0], [17.0, 0.1], [1.0, 1.0]], [0.70710677, 0.0, 0.70710677]);
+        a.add(
+            [[3.5, 1.25, 7.0], [0.1, -2.0, 0.333], [1e-7, 2.0, 15.9999], [16.0, 300.0, -0.0]],
+            [[0.0625, 2.0], [-0.0, 0.0], [17.0, 0.1], [1.0, 1.0]],
+            [0.70710677, 0.0, 0.70710677],
+        );
         let mut b = MeshBuf::default();
         b.add([[5.0, -64.0, 5.0], [5.0, -63.0, 5.0], [6.0, -63.0, 5.0], [6.0, -64.0, 5.0]], [[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], [0.0, 1.0, 0.0]);
         let (ma, mb) = (mat("stone"), mat("glass_pane_top"));
         let one: [Variant; 1] = [("full", vec![(&ma, &a), (&mb, &b)])];
         let lods: [Variant; 3] = [("full", vec![(&ma, &a), (&mb, &b)]), ("lod1", vec![(&mb, &b)]), ("lod2", vec![])];
         for meshes in [&one[..], &lods[..]] {
-        let direct = chunk_data(-3, 17, meshes, [256.0, 512.0, 1024.0]).unwrap();
-        let text = chunk_text(-3, 17, meshes, [256.0, 512.0, 1024.0]);
-        let parsed = LayerRegistry::find_by_id("usda").unwrap().read_bytes(text.into_bytes().into(), "t.usda").unwrap();
-        let mut pa = parsed.spec_paths();
-        let mut pb = direct.spec_paths();
-        pa.sort_by_key(|p| p.to_string());
-        pb.sort_by_key(|p| p.to_string());
-        assert_eq!(pa, pb, "same specs");
-        for p in &pa {
-            assert_eq!(parsed.spec_type(p), direct.spec_type(p), "{p}");
-            let mut fa = parsed.list_fields(p).unwrap_or_default();
-            let mut fb = direct.list_fields(p).unwrap_or_default();
-            fa.sort();
-            fb.sort();
-            assert_eq!(fa, fb, "fields of {p}");
-            for f in &fa {
-                assert_eq!(parsed.get_field(p, f).unwrap(), direct.get_field(p, f).unwrap(), "{p}.{f}");
+            let direct = chunk_data(-3, 17, meshes, [256.0, 512.0, 1024.0]).unwrap();
+            let text = chunk_text(-3, 17, meshes, [256.0, 512.0, 1024.0]);
+            let parsed = LayerRegistry::find_by_id("usda").unwrap().read_bytes(text.into_bytes().into(), "t.usda").unwrap();
+            let mut pa = parsed.spec_paths();
+            let mut pb = direct.spec_paths();
+            pa.sort_by_key(|p| p.to_string());
+            pb.sort_by_key(|p| p.to_string());
+            assert_eq!(pa, pb, "same specs");
+            for p in &pa {
+                assert_eq!(parsed.spec_type(p), direct.spec_type(p), "{p}");
+                let mut fa = parsed.list_fields(p).unwrap_or_default();
+                let mut fb = direct.list_fields(p).unwrap_or_default();
+                fa.sort();
+                fb.sort();
+                assert_eq!(fa, fb, "fields of {p}");
+                for f in &fa {
+                    assert_eq!(parsed.get_field(p, f).unwrap(), direct.get_field(p, f).unwrap(), "{p}.{f}");
+                }
             }
-        }
-        // Field insertion order differs from the parser's, so crate bytes differ in table layout;
-        // the content must survive a write + read round trip unchanged.
-        let usdc = LayerRegistry::find_by_id("usdc").unwrap();
-        let mut y = std::io::Cursor::new(Vec::new());
-        usdc.write(&direct, &mut y).unwrap();
-        let back = usdc.read_bytes(y.into_inner().into(), "t.usdc").unwrap();
-        for p in &pa {
-            for f in parsed.list_fields(p).unwrap_or_default() {
-                assert_eq!(parsed.get_field(p, &f).unwrap(), back.get_field(p, &f).unwrap(), "round trip {p}.{f}");
+            // Field insertion order differs from the parser's, so crate bytes differ in table layout;
+            // the content must survive a write + read round trip unchanged.
+            let usdc = LayerRegistry::find_by_id("usdc").unwrap();
+            let mut y = std::io::Cursor::new(Vec::new());
+            usdc.write(&direct, &mut y).unwrap();
+            let back = usdc.read_bytes(y.into_inner().into(), "t.usdc").unwrap();
+            for p in &pa {
+                for f in parsed.list_fields(p).unwrap_or_default() {
+                    assert_eq!(parsed.get_field(p, &f).unwrap(), back.get_field(p, &f).unwrap(), "round trip {p}.{f}");
+                }
             }
-        }
         }
     }
 }

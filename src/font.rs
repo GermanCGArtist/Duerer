@@ -114,6 +114,7 @@ impl Font {
         s.chars().map(|c| self.advance(c).unwrap_or(0.0)).sum()
     }
 
+    #[cfg(test)] // test helper
     pub fn len(&self) -> usize {
         self.glyphs.len()
     }

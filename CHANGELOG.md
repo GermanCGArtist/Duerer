@@ -1,5 +1,13 @@
 # Dürer changelog
 
+## v0.5.1 (2026-11-07)
+
+* Merge of v0.5.0 (resource-pack PBR) and v0.4.3 (Gaussian splats in the real-time viewer): all features work
+  together (`--lod-splats --viewer-cache --resourcepack …`).
+* Housekeeping: no compiler or clippy warnings, `cargo fmt` (`rustfmt.toml`), test-only helpers gated, build
+  instructions fixed (`cargo build --workspace`), viewer camera convention documented. 62 tests.
+* First release on GitHub (one commit and tag per version).
+
 ## v0.5.0 (2026-11-06)
 
 * Resource-pack PBR (LabPBR `_n` / `_s`): tangent-space normal maps (DirectX → OpenGL), occlusion /

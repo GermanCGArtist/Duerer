@@ -40,8 +40,13 @@ pub struct Splats {
     /// standard deviations along the local axes
     pub scale: Vec<[f32; 3]>,
     pub opacity: Vec<f32>,
-    /// display colour 0..1 (sun baked in)
+    /// display colour 0..1 (sun baked in; USD)
     pub color: Vec<[f32; 3]>,
+    /// unlit albedo 0..1 (coverage-weighted texel average; viewer cache, lit at runtime)
+    pub albedo: Vec<[f32; 3]>,
+    /// share of the quad area facing +x, -x, +y, -y, +z, -z (sums to 1): the viewer lights a splat as
+    /// sum_d w_d * max(d . sun, 0), exact for the axis-aligned faces of Minecraft models
+    pub dirw: Vec<[f32; 6]>,
 }
 
 impl Splats {
@@ -151,6 +156,7 @@ struct Acc {
     m2: [[f64; 3]; 3],
     col: [f64; 3],
     lit: f64,
+    dir: [f64; 6],
 }
 
 /// Gaussians for the detail quads of one chunk at cell size `cell` (blocks).
@@ -193,6 +199,9 @@ pub fn build(quads: &[DetailQuad], mats: &[Material], cell: f32, sun: [f32; 3]) 
         }
         let ndl = (n[0] * sun[0] as f64 + n[1] * sun[1] as f64 + n[2] * sun[2] as f64).abs();
         g.lit += a * ndl;
+        for (i, &nc) in n.iter().enumerate() {
+            g.dir[i * 2 + if nc >= 0.0 { 0 } else { 1 }] += a * nc * nc;
+        }
     }
     // deterministic order
     let mut keys: Vec<[i32; 5]> = groups.keys().copied().collect();
@@ -229,6 +238,8 @@ pub fn build(quads: &[DetailQuad], mats: &[Material], cell: f32, sun: [f32; 3]) 
         let opacity = (g.ac / (2.0 * std::f64::consts::PI * s0 * s1)).clamp(0.02, 0.99);
         let lit = AMBIENT as f64 + DIFFUSE as f64 * (g.lit / g.a);
         let color = g.col.map(|x| ((x / g.ac) * lit).clamp(0.0, 1.0) as f32);
+        out.albedo.push(g.col.map(|x| (x / g.ac).clamp(0.0, 1.0) as f32));
+        out.dirw.push(g.dir.map(|x| (x / g.a) as f32));
         out.pos.push(mean.map(|x| x as f32));
         out.rot.push(quat_from_cols([e0, e1, e2]));
         out.scale.push([s0 as f32, s1 as f32, s2 as f32]);
@@ -238,12 +249,173 @@ pub fn build(quads: &[DetailQuad], mats: &[Material], cell: f32, sun: [f32; 3]) 
     out
 }
 
+/// Moments of a set of Gaussians relative to an origin (viewer cache coarse levels): weight = covered
+/// area (opacity * 2 pi s0 s1), first and second moments of the mixture, weighted albedo and facing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Moments {
+    pub w: f32,
+    pub m1: [f32; 3],
+    /// xx, yy, zz, xy, xz, yz of sum w (Sigma + mu mu^T)
+    pub m2: [f32; 6],
+    pub alb: [f32; 3],
+    pub dir: [f32; 6],
+}
+
+fn rot_cols(q: [f32; 4]) -> [[f64; 3]; 3] {
+    let [w, x, y, z] = q.map(|c| c as f64);
+    // columns = images of the local x, y, z axes
+    [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y)],
+        [2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x)],
+        [2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y)],
+    ]
+}
+
+impl Moments {
+    /// Moments of splat `i` of `s`, whose position is `s.pos[i] + off - origin`.
+    pub fn of(s: &Splats, i: usize, off: [f64; 3]) -> Moments {
+        let sc = s.scale[i].map(|x| x as f64);
+        let w = s.opacity[i] as f64 * 2.0 * std::f64::consts::PI * sc[0] * sc[1];
+        let r = rot_cols(s.rot[i]);
+        let mu: [f64; 3] = std::array::from_fn(|k| s.pos[i][k] as f64 + off[k]);
+        let cov = |a: usize, b: usize| (0..3).map(|k| r[k][a] * r[k][b] * sc[k] * sc[k]).sum::<f64>();
+        let pairs = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)];
+        Moments {
+            w: w as f32,
+            m1: mu.map(|x| (w * x) as f32),
+            m2: pairs.map(|(a, b)| (w * (cov(a, b) + mu[a] * mu[b])) as f32),
+            alb: s.albedo[i].map(|x| (w * x as f64) as f32),
+            dir: s.dirw[i].map(|x| (w * x as f64) as f32),
+        }
+    }
+
+    /// Add `o`, whose origin lies at `d` relative to this one's origin.
+    pub fn add(&mut self, o: &Moments, d: [f64; 3]) {
+        let w = o.w as f64;
+        let m1: [f64; 3] = std::array::from_fn(|k| o.m1[k] as f64);
+        let pairs = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)];
+        // sum w (x + d)(x + d)^T = M2 + d M1^T + M1 d^T + W d d^T
+        for (j, (a, b)) in pairs.iter().enumerate() {
+            self.m2[j] = (self.m2[j] as f64 + o.m2[j] as f64 + d[*a] * m1[*b] + m1[*a] * d[*b] + w * d[*a] * d[*b]) as f32;
+        }
+        for k in 0..3 {
+            self.m1[k] = (self.m1[k] as f64 + m1[k] + w * d[k]) as f32;
+            self.alb[k] += o.alb[k];
+        }
+        for k in 0..6 {
+            self.dir[k] += o.dir[k];
+        }
+        self.w += o.w;
+    }
+
+    /// Opacity of the merged Gaussian (covered area / (2 pi s0 s1), unclamped).
+    pub fn opacity(&self, cell: f32) -> f64 {
+        self.gaussian(cell).map_or(0.0, |g| g.3)
+    }
+
+    /// mean, axes (columns), standard deviations, opacity (unclamped)
+    fn gaussian(&self, cell: f32) -> Option<([f64; 3], [[f64; 3]; 3], [f64; 3], f64)> {
+        let w = self.w as f64;
+        if w <= 1e-9 {
+            return None;
+        }
+        let mean: [f64; 3] = std::array::from_fn(|k| self.m1[k] as f64 / w);
+        let e = |j: usize| self.m2[j] as f64 / w;
+        let mut cov = [[e(0), e(3), e(4)], [e(3), e(1), e(5)], [e(4), e(5), e(2)]];
+        for a in 0..3 {
+            for b in 0..3 {
+                cov[a][b] -= mean[a] * mean[b];
+            }
+        }
+        let (ev, vecs) = eigen_sym(cov);
+        let mut idx = [0usize, 1, 2];
+        idx.sort_by(|&i, &j| ev[j].total_cmp(&ev[i]));
+        let col_of = |k: usize| [vecs[0][k], vecs[1][k], vecs[2][k]];
+        let (e0, e1) = (col_of(idx[0]), col_of(idx[1]));
+        let e2 = [e0[1] * e1[2] - e0[2] * e1[1], e0[2] * e1[0] - e0[0] * e1[2], e0[0] * e1[1] - e0[1] * e1[0]];
+        let s0 = ev[idx[0]].max(0.0).sqrt().max(0.08);
+        let s1 = ev[idx[1]].max(0.0).sqrt().max(0.08);
+        let s2 = ev[idx[2]].max(0.0).sqrt().max(0.03 * cell as f64);
+        Some((mean, [e0, e1, e2], [s0, s1, s2], w / (2.0 * std::f64::consts::PI * s0 * s1)))
+    }
+
+    /// The merged Gaussian (position relative to the origin), appended to `out`; `cell` sets the
+    /// minimum extents like `build`.
+    pub fn emit(&self, cell: f32, out: &mut Splats) {
+        let Some((mean, axes, sd, op)) = self.gaussian(cell) else { return };
+        let w = self.w as f64;
+        let alb = self.alb.map(|x| (x as f64 / w).clamp(0.0, 1.0) as f32);
+        out.pos.push(mean.map(|x| x as f32));
+        out.rot.push(quat_from_cols(axes));
+        out.scale.push(sd.map(|x| x as f32));
+        out.opacity.push(op.clamp(0.02, 0.99) as f32);
+        out.color.push(alb);
+        out.albedo.push(alb);
+        out.dirw.push(self.dir.map(|x| (x as f64 / w) as f32));
+    }
+}
+
+/// A merged Gaussian is only kept when it stays at least this opaque (else scattered detail would
+/// become one huge faint blob that veils everything behind it).
+pub const MERGE_MIN_OPACITY: f64 = 0.3;
+/// Gaussians kept per coarse cell at most.
+pub const MAX_PER_CELL: usize = 8;
+
+/// Reduce the Gaussians of one coarse cell (moments relative to the same origin): greedy merging
+/// while the result stays opaque, then at most `MAX_PER_CELL` by merging the best pairs.
+pub fn cluster(mut list: Vec<Moments>, cell: f32) -> Vec<Moments> {
+    list.sort_by(|a, b| b.w.total_cmp(&a.w));
+    let mut out: Vec<Moments> = Vec::new();
+    for m in list {
+        let mut best: Option<(f64, usize)> = None;
+        for (i, r) in out.iter().enumerate() {
+            let mut t = *r;
+            t.add(&m, [0.0; 3]);
+            let op = t.opacity(cell);
+            if op >= MERGE_MIN_OPACITY && best.is_none_or(|b| op > b.0) {
+                best = Some((op, i));
+            }
+        }
+        match best {
+            Some((_, i)) => out[i].add(&m, [0.0; 3]),
+            None => out.push(m),
+        }
+    }
+    while out.len() > MAX_PER_CELL {
+        let mut best = (f64::MIN, 0, 1);
+        for i in 0..out.len() {
+            for j in i + 1..out.len() {
+                let mut t = out[i];
+                t.add(&out[j], [0.0; 3]);
+                let op = t.opacity(cell);
+                if op > best.0 {
+                    best = (op, i, j);
+                }
+            }
+        }
+        let m = out.remove(best.2);
+        out[best.1].add(&m, [0.0; 3]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn mat(cov: f32) -> Material {
-        Material { name: "leaves".into(), file: None, kind: MatKind::Cutout, color: [0.2, 0.6, 0.1], layers: vec![], force: None, emissive: None, coverage: cov, normal_map: None, orm_map: None }
+        Material {
+            name: "leaves".into(),
+            file: None,
+            kind: MatKind::Cutout,
+            color: [0.2, 0.6, 0.1],
+            layers: vec![],
+            force: None,
+            emissive: None,
+            coverage: cov,
+            normal_map: None,
+            orm_map: None,
+        }
     }
 
     fn rotate(q: [f32; 4], v: [f64; 3]) -> [f64; 3] {
@@ -285,6 +457,46 @@ mod tests {
         let full = build(&q, &[mat(1.0)], 2.0, [0.0, 1.0, 0.0]).opacity[0];
         let half = build(&q, &[mat(0.25)], 2.0, [0.0, 1.0, 0.0]).opacity[0];
         assert!(half < full * 0.6, "{half} vs {full}");
+    }
+
+    /// Merging the moments of two unit squares (flat Gaussians, sd 1/sqrt(12), opacity 1) gives the
+    /// Gaussian of the 1x2 rectangle: sd 1/sqrt(12) x 2/sqrt(12), opacity 1, centred between them.
+    #[test]
+    fn moment_merge_matches_direct_build() {
+        let sd = 1.0 / 12f32.sqrt();
+        let mut s = Splats::default();
+        for z in [0.5f32, 1.5] {
+            s.pos.push([0.5, 1.0, z]);
+            s.rot.push([0.70710677, 0.70710677, 0.0, 0.0]); // local z (thin) -> world y
+            s.scale.push([sd, sd, 0.01]);
+            s.opacity.push(1.0);
+            s.color.push([0.5; 3]);
+            s.albedo.push([0.5; 3]);
+            s.dirw.push([0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        }
+        let mut m = Moments::of(&s, 0, [0.0; 3]);
+        // the second one relative to an origin shifted by (0, 0, 1), moved back when added
+        let mb = Moments::of(&s, 1, [0.0, 0.0, -1.0]);
+        m.add(&mb, [0.0, 0.0, 1.0]);
+        let mut out = Splats::default();
+        m.emit(4.0, &mut out);
+        let p = out.pos[0];
+        assert!((p[0] - 0.5).abs() < 1e-4 && (p[1] - 1.0).abs() < 1e-4 && (p[2] - 1.0).abs() < 1e-4, "{p:?}");
+        let sc = out.scale[0];
+        assert!((sc[0] - 2.0 * sd).abs() < 1e-3 && (sc[1] - sd).abs() < 1e-3, "{sc:?}");
+        assert!((out.opacity[0] - 0.99).abs() < 0.02, "{}", out.opacity[0]);
+        assert!((out.dirw[0][2] - 1.0).abs() < 1e-5, "all faces up: {:?}", out.dirw[0]);
+    }
+
+    /// Two far-apart blobs stay separate; two touching ones merge.
+    #[test]
+    fn cluster_keeps_scattered_detail_apart() {
+        let q = |x: f32| DetailQuad { pos: [[x, 1.0, 0.0], [x, 1.0, 1.0], [x + 1.0, 1.0, 1.0], [x + 1.0, 1.0, 0.0]], mat: 0 };
+        let s = build(&[q(0.0), q(1.0), q(40.0)], &[mat(1.0)], 1.0, [0.0, 1.0, 0.0]);
+        assert_eq!(s.len(), 3);
+        let ms: Vec<Moments> = (0..3).map(|i| Moments::of(&s, i, [0.0; 3])).collect();
+        let c = cluster(ms, 64.0);
+        assert_eq!(c.len(), 2, "adjacent quads merge, the distant one stays apart");
     }
 
     #[test]

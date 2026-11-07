@@ -17,6 +17,7 @@ impl RegionFile {
         Ok(RegionFile { path: path.to_path_buf(), data })
     }
 
+    #[cfg(test)] // test helper
     pub fn from_bytes(path: PathBuf, data: Vec<u8>) -> Self {
         RegionFile { path, data }
     }
@@ -161,12 +162,14 @@ pub enum SectionBlocks {
 }
 
 pub struct ChunkColumn {
+    /// DataVersion of the chunk (read by the real-world test; old chunks are skipped by status).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub data_version: i32,
     pub cx: i32,
     pub cz: i32,
     /// (section Y, blocks)
     pub sections: Vec<(i32, SectionBlocks)>,
     pub status: String,
-    pub data_version: i32,
     /// Count of block entities.
     pub block_entities: usize,
     /// Block entity NBT compounds (id, x, y, z, …) for the entity renderer.
@@ -176,6 +179,7 @@ pub struct ChunkColumn {
 }
 
 impl ChunkColumn {
+    #[cfg(test)] // test helper
     pub fn get(&self, x: usize, y: i32, z: usize) -> u16 {
         let sy = y.div_euclid(16);
         for (s, b) in &self.sections {
@@ -212,7 +216,6 @@ pub fn parse_chunk(root: &Tag, reg: &Registry) -> Result<ChunkColumn> {
     let cx = root.get("xPos").and_then(Tag::as_i32).ok_or_else(|| anyhow!("missing xPos"))?;
     let cz = root.get("zPos").and_then(Tag::as_i32).ok_or_else(|| anyhow!("missing zPos"))?;
     let status = root.get("Status").and_then(Tag::as_str).unwrap_or("").to_string();
-    let data_version = root.get("DataVersion").and_then(Tag::as_i32).unwrap_or(0);
     let block_entity_tags: Vec<Tag> = root.get("block_entities").and_then(Tag::as_list).map(|l| l.to_vec()).unwrap_or_default();
     let block_entities = block_entity_tags.len();
     let mut sections = Vec::new();
@@ -262,6 +265,7 @@ pub fn parse_chunk(root: &Tag, reg: &Registry) -> Result<ChunkColumn> {
         }
     }
     sections.sort_by_key(|(y, _)| *y);
+    let data_version = root.get("DataVersion").and_then(Tag::as_i32).unwrap_or(0);
     Ok(ChunkColumn { cx, cz, sections, status, data_version, block_entities, block_entity_tags, biomes })
 }
 
@@ -391,8 +395,7 @@ mod tests {
     // ---- tests against the real example world (skipped if not present) ----
 
     pub fn example_region_dir() -> Option<PathBuf> {
-        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../exampleworld/bestes_proejct_02/dimensions/minecraft/overworld/region");
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../exampleworld/bestes_proejct_02/dimensions/minecraft/overworld/region");
         p.is_dir().then_some(p)
     }
 

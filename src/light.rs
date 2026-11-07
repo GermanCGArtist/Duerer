@@ -130,7 +130,18 @@ pub fn light_level(s: &BlockState) -> u8 {
 
 pub fn emit_mode(s: &BlockState) -> EmitMode {
     match s.short_name() {
-        "glowstone" | "sea_lantern" | "shroomlight" | "redstone_lamp" | "lava" | "fire" | "soul_fire" | "end_rod" | "ochre_froglight" | "verdant_froglight" | "pearlescent_froglight" | "nether_portal" => EmitMode::Full,
+        "glowstone"
+        | "sea_lantern"
+        | "shroomlight"
+        | "redstone_lamp"
+        | "lava"
+        | "fire"
+        | "soul_fire"
+        | "end_rod"
+        | "ochre_froglight"
+        | "verdant_froglight"
+        | "pearlescent_froglight"
+        | "nether_portal" => EmitMode::Full,
         n if n.ends_with("copper_bulb") => EmitMode::Masked,
         _ => EmitMode::Masked,
     }

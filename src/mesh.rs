@@ -5,6 +5,7 @@
 //!   * the neighbour's side facing us is fully covered by an opaque quad → hidden
 //!   * glass-like blocks hide faces against the same block
 //!   * cave culling: the neighbour cell must be reachable from the sky (flood fill)
+//!
 //! Quads without a cullface (plants, inner stair faces) are kept if their own cell is
 //! reachable from the sky.
 //!
@@ -22,8 +23,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub struct Tile {
     pub cx0: i32,
     pub cz0: i32,
-    pub wc: usize,
-    pub dc: usize,
     pub min_y: i32,
     pub height: usize,
     pub dx: usize,
@@ -46,7 +45,7 @@ impl Tile {
     pub fn new(cx0: i32, cz0: i32, wc: usize, dc: usize, min_y: i32, height: usize) -> Self {
         let (dx, dz) = (wc * 16, dc * 16);
         let n = dx * dz * height;
-        Tile { cx0, cz0, wc, dc, min_y, height, dx, dz, blocks: vec![AIR; n], visible: vec![0; n.div_ceil(64)], biomes: vec![0; (dx / 4) * (dz / 4) * height.div_ceil(4)] }
+        Tile { cx0, cz0, min_y, height, dx, dz, blocks: vec![AIR; n], visible: vec![0; n.div_ceil(64)], biomes: vec![0; (dx / 4) * (dz / 4) * height.div_ceil(4)] }
     }
 
     #[inline]
@@ -343,7 +342,19 @@ pub fn collect_tints(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Optio
 /// `closed`: treat everything outside the clip box and below the world as visible air, so the
 /// export gets solid side walls (cross-sections) and a bedrock floor instead of open cuts.
 #[allow(clippy::too_many_arguments)]
-pub fn mesh_chunk(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Option<Clip>, cave_cull: bool, closed: bool, greedy: bool, tints: Option<&TintCtx>, extras: &[Placed]) -> BTreeMap<u32, MeshBuf> {
+#[cfg(test)] // tests; the exporter calls mesh_chunk_detail
+pub fn mesh_chunk(
+    tile: &Tile,
+    baked: &[Baked],
+    cx: i32,
+    cz: i32,
+    clip: Option<Clip>,
+    cave_cull: bool,
+    closed: bool,
+    greedy: bool,
+    tints: Option<&TintCtx>,
+    extras: &[Placed],
+) -> BTreeMap<u32, MeshBuf> {
     mesh_chunk_detail(tile, baked, cx, cz, clip, cave_cull, closed, greedy, tints, extras, None).0
 }
 
@@ -599,7 +610,21 @@ mod tests {
         }
     }
     fn air() -> Baked {
-        Baked { quads: vec![], full_opaque: [false; 6], full_geom: [false; 6], opaque: false, fluid: Fluid::None, fluid_mat: 0, self_cull: false, name_id: 0, no_geometry: false, side_faces: Default::default(), join_same: true, tint_tpls: vec![], fluid_tint: None }
+        Baked {
+            quads: vec![],
+            full_opaque: [false; 6],
+            full_geom: [false; 6],
+            opaque: false,
+            fluid: Fluid::None,
+            fluid_mat: 0,
+            self_cull: false,
+            name_id: 0,
+            no_geometry: false,
+            side_faces: Default::default(),
+            join_same: true,
+            tint_tpls: vec![],
+            fluid_tint: None,
+        }
     }
 
     fn quads(m: &BTreeMap<u32, MeshBuf>) -> usize {

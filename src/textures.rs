@@ -310,7 +310,18 @@ impl Materials {
         let name = self.unique_name(&name_base);
         let id = self.list.len() as u32;
         let mat = match base {
-            None => Material { name, file: None, kind: force.unwrap_or(MatKind::Opaque), color: [1.0, 0.0, 1.0], layers: layers.to_vec(), force, emissive: None, coverage: 1.0, normal_map: None, orm_map: None },
+            None => Material {
+                name,
+                file: None,
+                kind: force.unwrap_or(MatKind::Opaque),
+                color: [1.0, 0.0, 1.0],
+                layers: layers.to_vec(),
+                force,
+                emissive: None,
+                coverage: 1.0,
+                normal_map: None,
+                orm_map: None,
+            },
             Some(img) => {
                 let (mut sum, mut n) = ([0f64; 3], 0f64);
                 let (mut any_partial, mut any_zero) = (false, false);
@@ -356,7 +367,13 @@ impl Materials {
                 // LabPBR maps of the base layer (first layer of the stack), sized like the albedo
                 let base_tex = layers.first().map(|l| l.tex.clone()).unwrap_or_default();
                 let (nmap, smap) = if self.pbr && !base_tex.is_empty() {
-                    let fit = |m: RgbaImage| if m.dimensions() != img.dimensions() { image::imageops::resize(&m, img.width(), img.height(), image::imageops::FilterType::Nearest) } else { m };
+                    let fit = |m: RgbaImage| {
+                        if m.dimensions() != img.dimensions() {
+                            image::imageops::resize(&m, img.width(), img.height(), image::imageops::FilterType::Nearest)
+                        } else {
+                            m
+                        }
+                    };
                     (self.load_opt(assets, &format!("{base_tex}_n")).map(fit), self.load_opt(assets, &format!("{base_tex}_s")).map(fit))
                 } else {
                     (None, None)

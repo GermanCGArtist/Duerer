@@ -70,10 +70,12 @@ impl Registry {
         id
     }
 
+    #[cfg(test)] // test helper
     pub fn len(&self) -> usize {
         self.inner.lock().unwrap().list.len()
     }
 
+    #[cfg(test)] // test helper
     pub fn get(&self, id: u16) -> Arc<BlockState> {
         self.inner.lock().unwrap().list[id as usize].clone()
     }
