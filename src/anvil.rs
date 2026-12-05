@@ -1,8 +1,8 @@
 //! Anvil region files (`r.X.Z.mca`) and 1.18+ chunk sections.
 
 use crate::nbt::{self, Tag};
-use crate::registry::{BlockState, Registry, AIR};
-use anyhow::{anyhow, bail, Context, Result};
+use crate::registry::{AIR, BlockState, Registry};
+use anyhow::{Context, Result, anyhow, bail};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -176,6 +176,9 @@ pub struct ChunkColumn {
     pub block_entity_tags: Vec<Tag>,
     /// (section Y, 4x4x4 biome ids, index = y*16 + z*4 + x)
     pub biomes: Vec<(i32, [u16; 64])>,
+    pub last_update: i64,
+    pub inhabited_time: i64,
+    pub data_hash: u64,
 }
 
 impl ChunkColumn {
@@ -208,14 +211,57 @@ fn parse_block_state(t: &Tag) -> Result<BlockState> {
     Ok(BlockState { name: name.to_string(), props })
 }
 
+/// Quick deterministic 64-bit FNV-1a hash over chunk sections, biomes, and block entities.
+pub fn hash_chunk_data(sections: &[(i32, SectionBlocks)], biomes: &[(i32, [u16; 64])], block_entities: usize) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100000001b3);
+    };
+    mix(&mut h, sections.len() as u64);
+    for (y, sec) in sections {
+        mix(&mut h, *y as i64 as u64);
+        match sec {
+            SectionBlocks::Uniform(id) => {
+                mix(&mut h, 1);
+                mix(&mut h, *id as u64);
+            }
+            SectionBlocks::Dense(arr) => {
+                mix(&mut h, 2);
+                for chunk in arr.chunks_exact(4) {
+                    let word = (chunk[0] as u64) | ((chunk[1] as u64) << 16) | ((chunk[2] as u64) << 32) | ((chunk[3] as u64) << 48);
+                    mix(&mut h, word);
+                }
+            }
+        }
+    }
+    mix(&mut h, biomes.len() as u64);
+    for (y, b) in biomes {
+        mix(&mut h, *y as i64 as u64);
+        for chunk in b.chunks_exact(4) {
+            let word = (chunk[0] as u64) | ((chunk[1] as u64) << 16) | ((chunk[2] as u64) << 32) | ((chunk[3] as u64) << 48);
+            mix(&mut h, word);
+        }
+    }
+    mix(&mut h, block_entities as u64);
+    h
+}
+
 /// Parse 1.18+ chunk NBT into a column of sections with global state ids.
 pub fn parse_chunk(root: &Tag, reg: &Registry) -> Result<ChunkColumn> {
+    parse_chunk_at(root, reg, None)
+}
+
+/// Parse 1.18+ chunk NBT into a column, using optional `(cx, cz)` fallback if `xPos`/`zPos` are omitted.
+pub fn parse_chunk_at(root: &Tag, reg: &Registry, fallback: Option<(i32, i32)>) -> Result<ChunkColumn> {
     if root.get("Level").is_some() {
         bail!("pre-1.18 chunk format (Level compound) is not supported");
     }
-    let cx = root.get("xPos").and_then(Tag::as_i32).ok_or_else(|| anyhow!("missing xPos"))?;
-    let cz = root.get("zPos").and_then(Tag::as_i32).ok_or_else(|| anyhow!("missing zPos"))?;
+    let cx = root.get("xPos").and_then(Tag::as_i32).or_else(|| fallback.map(|f| f.0)).ok_or_else(|| anyhow!("missing xPos"))?;
+    let cz = root.get("zPos").and_then(Tag::as_i32).or_else(|| fallback.map(|f| f.1)).ok_or_else(|| anyhow!("missing zPos"))?;
     let status = root.get("Status").and_then(Tag::as_str).unwrap_or("").to_string();
+    let last_update = root.get("LastUpdate").and_then(Tag::as_i64).unwrap_or(0);
+    let inhabited_time = root.get("InhabitedTime").and_then(Tag::as_i64).unwrap_or(0);
     let block_entity_tags: Vec<Tag> = root.get("block_entities").and_then(Tag::as_list).map(|l| l.to_vec()).unwrap_or_default();
     let block_entities = block_entity_tags.len();
     let mut sections = Vec::new();
@@ -266,13 +312,15 @@ pub fn parse_chunk(root: &Tag, reg: &Registry) -> Result<ChunkColumn> {
     }
     sections.sort_by_key(|(y, _)| *y);
     let data_version = root.get("DataVersion").and_then(Tag::as_i32).unwrap_or(0);
-    Ok(ChunkColumn { cx, cz, sections, status, data_version, block_entities, block_entity_tags, biomes })
+    let data_hash = hash_chunk_data(&sections, &biomes, block_entities);
+    Ok(ChunkColumn { cx, cz, sections, status, data_version, block_entities, block_entity_tags, biomes, last_update, inhabited_time, data_hash })
 }
 
 pub fn load_chunk(region: &RegionFile, lx: usize, lz: usize, reg: &Registry) -> Result<Option<ChunkColumn>> {
+    let fallback = parse_region_name(&region.path).map(|(rx, rz)| (rx * 32 + lx as i32, rz * 32 + lz as i32));
     match region.chunk_bytes(lx, lz)? {
         None => Ok(None),
-        Some(b) => Ok(Some(parse_chunk(&nbt::parse(&b)?, reg)?)),
+        Some(b) => Ok(Some(parse_chunk_at(&nbt::parse(&b)?, reg, fallback)?)),
     }
 }
 

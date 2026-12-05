@@ -4,12 +4,12 @@
 //! entity textures land where the game puts them.
 //!
 //! Covered: chests (normal, trapped, ender, copper; single/left/right), standing and wall signs,
-//! beds, shulker boxes, mob/player heads (standing and wall), banners (standing and wall, base
-//! colour only).
+//! hanging signs (ceiling and wall), beds, shulker boxes, mob/player heads (standing and wall),
+//! banners (standing and wall), decorated pots, conduits, bells, and lectern/enchanting books.
 //! Approximations / TODO(block-entities):
-//!   * sign text, banner patterns, player head skins (NBT) are not read (Steve skin is used),
-//!   * hanging signs, decorated pots, bells, conduits, lectern/enchanting books, dragon/piglin heads,
-//!   * lid/flag animation states are rest poses.
+//!   * player head skins (NBT) are not read (Steve skin is used),
+//!   * dragon/piglin heads,
+//!   * lid/flag/bell/book animation states are rest poses.
 //!   * TODO(instancing): these shapes repeat a lot; they are prime candidates for prototypes.
 
 use crate::registry::BlockState;
@@ -179,7 +179,7 @@ fn y_rot(facing: &str) -> f32 {
     }
 }
 
-const WOODS: &[&str] = &["dark_oak", "pale_oak", "oak", "spruce", "birch", "jungle", "acacia", "mangrove", "cherry", "bamboo", "crimson", "warped"];
+const WOODS: &[&str] = &["dark_oak", "pale_oak", "oak", "spruce", "birch", "jungle", "acacia", "mangrove", "cherry", "bamboo", "crimson", "warped", "poplar"];
 const COLORS: &[(&str, u32)] = &[
     ("light_blue", 0x3AB3DA),
     ("light_gray", 0x9D9D97),
@@ -270,6 +270,30 @@ pub fn geometry(s: &BlockState) -> Option<Vec<Part>> {
         };
         let suffix = if t == "ender" { "" } else { suffix };
         return Some(vec![Part { layers: tex(&format!("chest/{t}{suffix}")), tex_size: [64.0, 64.0], cubes, pose }]);
+    }
+
+    // ---- hanging signs (HangingSignRenderer, <26.3 entity renderer fallback) ----
+    if let Some(wood) = n.strip_suffix("_wall_hanging_sign").or_else(|| n.strip_suffix("_hanging_sign")).filter(|w| WOODS.contains(w)) {
+        let wall = n.ends_with("_wall_hanging_sign");
+        let rot = if wall { y_rot(prop("facing")) } else { prop("rotation").parse::<f32>().unwrap_or(0.0) * 22.5 };
+        let pose = Pose::id().tr(0.5, 0.0, 0.5).ry(-rot);
+        let mut cubes = vec![cube(0.0, 12.0, [-7.0, 0.0, -1.0], [14.0, 10.0, 2.0], [0.0; 3])];
+        if wall {
+            cubes.push(cube(0.0, 0.0, [-8.0, 14.0, -2.0], [16.0, 2.0, 4.0], [0.0; 3]));
+            cubes.push(cube(0.0, 6.0, [-5.5, 10.0, -0.5], [1.0, 4.0, 1.0], [0.0; 3]));
+            cubes.push(cube(0.0, 6.0, [4.5, 10.0, -0.5], [1.0, 4.0, 1.0], [0.0; 3]));
+        } else if prop("attached") == "true" {
+            let mut left = cube(14.0, 6.0, [-0.5, 0.0, -0.5], [1.0, 6.5, 1.0], [-4.5, 10.0, 0.0]);
+            left.rot = [0.0, 0.0, -32.0];
+            let mut right = cube(14.0, 6.0, [-0.5, 0.0, -0.5], [1.0, 6.5, 1.0], [4.5, 10.0, 0.0]);
+            right.rot = [0.0, 0.0, 32.0];
+            cubes.push(left);
+            cubes.push(right);
+        } else {
+            cubes.push(cube(0.0, 6.0, [-5.5, 10.0, -0.5], [1.0, 6.0, 1.0], [0.0; 3]));
+            cubes.push(cube(0.0, 6.0, [4.5, 10.0, -0.5], [1.0, 6.0, 1.0], [0.0; 3]));
+        }
+        return Some(vec![Part { layers: tex(&format!("signs/hanging/{wood}")), tex_size: [64.0, 32.0], cubes, pose }]);
     }
 
     // ---- signs (SignRenderer) ----
@@ -382,7 +406,68 @@ pub fn geometry(s: &BlockState) -> Option<Vec<Part>> {
         }
         return Some(vec![Part { layers: vec![Layer { tex: "minecraft:entity/banner/banner_base".into(), tint: None }], tex_size: [64.0, 64.0], cubes: sticks, pose }]);
     }
+
+    // ---- decorated pots (DecoratedPotRenderer) ----
+    if n == "decorated_pot" {
+        let pose = center.ry(-y_rot(prop("facing"))).tr(-0.5, -0.5, -0.5);
+        let base_cubes = vec![
+            cube(0.0, 0.0, [4.0, 17.0, 4.0], [8.0, 3.0, 8.0], [0.0; 3]),    // neck
+            cube(0.0, 13.0, [5.0, 16.0, 5.0], [6.0, 1.0, 6.0], [0.0; 3]),   // collar
+            cube(0.0, 13.0, [1.0, 0.0, 1.0], [14.0, 0.5, 14.0], [0.0; 3]),  // bottom cap
+            cube(0.0, 13.0, [1.0, 15.5, 1.0], [14.0, 0.5, 14.0], [0.0; 3]), // top cap
+        ];
+        let body_cubes = vec![cube(0.0, 0.0, [1.0, 0.0, 1.0], [14.0, 16.0, 14.0], [0.0; 3])];
+        return Some(vec![
+            Part { layers: tex("decorated_pot/decorated_pot_base"), tex_size: [32.0, 32.0], cubes: base_cubes, pose },
+            Part { layers: tex("decorated_pot/decorated_pot_side"), tex_size: [16.0, 16.0], cubes: body_cubes, pose },
+        ]);
+    }
+
+    // ---- conduits (ConduitRenderer) ----
+    if n == "conduit" {
+        return Some(vec![
+            Part { layers: tex("conduit/cage"), tex_size: [32.0, 16.0], cubes: vec![cube(0.0, 0.0, [-4.0, -4.0, -4.0], [8.0, 8.0, 8.0], [0.0; 3])], pose: center },
+            Part { layers: tex("conduit/base"), tex_size: [32.0, 16.0], cubes: vec![cube(0.0, 0.0, [-3.0, -3.0, -3.0], [6.0, 6.0, 6.0], [0.0; 3])], pose: center },
+        ]);
+    }
+
     None
+}
+
+fn open_book_part(pose: Pose) -> Part {
+    let spine = cube(12.0, 0.0, [-0.5, -5.0, -0.5], [1.0, 10.0, 1.0], [0.0; 3]);
+    let mut left_cover = cube(0.0, 0.0, [-6.0, -5.0, -0.5], [6.0, 10.0, 1.0], [0.0; 3]);
+    left_cover.rot = [0.0, -65.0, 0.0];
+    let mut right_cover = cube(16.0, 0.0, [0.0, -5.0, -0.5], [6.0, 10.0, 1.0], [0.0; 3]);
+    right_cover.rot = [0.0, 65.0, 0.0];
+    let mut left_pages = cube(0.0, 10.0, [-5.0, -4.0, 0.5], [5.0, 8.0, 1.0], [0.0; 3]);
+    left_pages.rot = [0.0, -60.0, 0.0];
+    let mut right_pages = cube(12.0, 10.0, [0.0, -4.0, 0.5], [5.0, 8.0, 1.0], [0.0; 3]);
+    right_pages.rot = [0.0, 60.0, 0.0];
+    Part { layers: tex("enchantment/enchanting_table_book"), tex_size: [64.0, 32.0], cubes: vec![spine, left_cover, right_cover, left_pages, right_pages], pose }
+}
+
+/// Entity attachments for blocks that already have JSON frame/stand geometry (bells, lectern & enchanting books).
+pub fn attachment_geometry(s: &BlockState) -> Option<Vec<Part>> {
+    let n = s.short_name();
+    let prop = |k: &str| s.prop(k).unwrap_or("");
+    match n {
+        "bell" => {
+            let yaw = y_rot(prop("facing"));
+            let pose = Pose::id().tr(0.5, 13.0 / 16.0, 0.5).ry(-yaw);
+            let cubes = vec![cube(0.0, 0.0, [-3.0, -7.0, -3.0], [6.0, 7.0, 6.0], [0.0; 3]), cube(0.0, 13.0, [-4.0, -9.0, -4.0], [8.0, 2.0, 8.0], [0.0; 3])];
+            Some(vec![Part { layers: tex("bell/bell_body"), tex_size: [32.0, 32.0], cubes, pose }])
+        }
+        "enchanting_table" => {
+            let pose = Pose::id().tr(0.5, 1.05, 0.5).rx(-60.0);
+            Some(vec![open_book_part(pose)])
+        }
+        "lectern" if prop("has_book") == "true" => {
+            let pose = Pose::id().tr(0.5, 0.92, 0.5).ry(-y_rot(prop("facing"))).rx(-67.5);
+            Some(vec![open_book_part(pose)])
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -457,5 +542,31 @@ mod tests {
         let flag = banner_flag_part(&st("white_banner", &[("rotation", "0")])).unwrap();
         assert_eq!(part_quads(&flag).len(), 6);
         assert!(geometry(&st("stone", &[])).is_none());
+    }
+
+    #[test]
+    fn hanging_sign_pot_conduit_bell_and_books() {
+        let hs = geometry(&st("oak_hanging_sign", &[("rotation", "0"), ("attached", "false")])).unwrap();
+        let (lo, hi) = bounds(&hs);
+        assert!(lo[1] >= -1e-3 && (hi[1] - 1.0).abs() < 1e-3, "ceiling hanging sign reaches y=1: {lo:?} {hi:?}");
+        let whs = geometry(&st("spruce_wall_hanging_sign", &[("facing", "north")])).unwrap();
+        let (lo, hi) = bounds(&whs);
+        assert!((hi[0] - lo[0] - 1.0).abs() < 1e-3 && (hi[1] - 1.0).abs() < 1e-3, "wall hanging sign bar spans 16px: {lo:?} {hi:?}");
+
+        let pot = geometry(&st("decorated_pot", &[("facing", "south")])).unwrap();
+        let (lo, hi) = bounds(&pot);
+        assert!(lo[0] > 0.05 && hi[0] < 0.95 && hi[1] > 1.2, "decorated pot neck > 1 block: {lo:?} {hi:?}");
+
+        let cond = geometry(&st("conduit", &[])).unwrap();
+        let (lo, hi) = bounds(&cond);
+        assert!(close(lo, [0.25; 3]) && close(hi, [0.75; 3]), "conduit 8px centered cage: {lo:?} {hi:?}");
+
+        let bell = attachment_geometry(&st("bell", &[("facing", "north"), ("attachment", "ceiling")])).unwrap();
+        assert!(!bounds(&bell).0[0].is_nan());
+
+        let enc = attachment_geometry(&st("enchanting_table", &[])).unwrap();
+        assert!(bounds(&enc).1[1] > 0.9, "floating enchanting book sits above table");
+        assert!(attachment_geometry(&st("lectern", &[("facing", "north"), ("has_book", "false")])).is_none());
+        assert!(attachment_geometry(&st("lectern", &[("facing", "north"), ("has_book", "true")])).is_some());
     }
 }

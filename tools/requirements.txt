@@ -1,0 +1,4 @@
+# Optional Python dependencies for Duerer USD tools
+# (tools/verify_usd.py, tools/usdview_lod.py, tools/lod_select.py, etc.)
+usd-core>=24.08
+numpy>=1.24

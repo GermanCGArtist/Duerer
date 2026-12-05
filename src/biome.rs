@@ -4,7 +4,7 @@
 //! TODO(swamp-noise): swamp grass alternates between two colours via a noise function;
 //!   v0.1.4 always uses the warmer one (#6A7039).
 
-use crate::assets::{split_id, Assets};
+use crate::assets::{Assets, split_id};
 use crate::registry::BlockState;
 use image::RgbaImage;
 use serde_json::Value;

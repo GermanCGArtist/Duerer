@@ -1,12 +1,9 @@
-//! Geometry that depends on block-entity NBT (not on the block state): sign text and banner
-//! flags with their patterns. Generated per block entity while meshing; materials are created
-//! in a pre-pass (see export.rs).
-//!
-//! TODO(block-entities): hanging-sign text, player head skins (profile -> skin download is out of
-//!   scope offline), lectern/enchanting books, decorated pot sherds.
+//! Geometry that depends on block-entity NBT (not on the block state): sign text, hanging sign
+//! text, banner flags with their patterns, and decorated pot sherds. Generated per block entity
+//! while meshing; materials are created in a pre-pass (see export.rs).
 
-use crate::entity::{banner_flag_part, part_quads, Pose};
-use crate::font::{component_text, Font};
+use crate::entity::{Pose, banner_flag_part, part_quads};
+use crate::font::{Font, component_text};
 use crate::nbt::Tag;
 use crate::registry::BlockState;
 use crate::textures::{Layer, MatKind};
@@ -74,91 +71,99 @@ pub fn sign_text_rgb(dye: &str, glowing: bool) -> [u8; 3] {
     [d(c >> 16), d(c >> 8), d(c)]
 }
 
-const WOODS: &[&str] = &["dark_oak", "pale_oak", "oak", "spruce", "birch", "jungle", "acacia", "mangrove", "cherry", "bamboo", "crimson", "warped"];
+const WOODS: &[&str] = &["dark_oak", "pale_oak", "oak", "spruce", "birch", "jungle", "acacia", "mangrove", "cherry", "bamboo", "crimson", "warped", "poplar"];
 
 pub struct Stats {
     pub glyphs: usize,
     pub missing: usize,
 }
 
+fn render_sign_text(pose: Pose, t: &Tag, font: &Font, stats: &mut Stats) -> Vec<Extra> {
+    let lines: Vec<String> = t.get("messages").and_then(Tag::as_list).into_iter().flatten().map(component_text).collect();
+    if lines.iter().all(|l| l.trim().is_empty()) {
+        return Vec::new();
+    }
+    let dye = t.get("color").and_then(Tag::as_str).unwrap_or("black");
+    let glowing = t.get("has_glowing_text").and_then(Tag::as_i64).unwrap_or(0) != 0;
+    let rgb = sign_text_rgb(dye, glowing);
+    let front = pose.apply([0.0, 0.0, 1.0]);
+    let origin = pose.apply([0.0; 3]);
+    let facing = [front[0] - origin[0], front[1] - origin[1], front[2] - origin[2]];
+    let mut by_tex: Vec<Extra> = Vec::new();
+    for (i, line) in lines.iter().enumerate().take(4) {
+        let mut x = -font.width(line) / 2.0;
+        let y = i as f32 * 10.0 - 20.0;
+        for c in line.chars() {
+            let Some(adv) = font.advance(c) else {
+                stats.missing += 1;
+                continue;
+            };
+            if let Some(g) = font.glyph(c) {
+                let [u0, v0, cw, ch] = g.cell;
+                let (x0, x1) = (x, x + cw * g.scale);
+                let (y0, y1) = (y + g.top, y + g.top + ch * g.scale);
+                // TL, BL, BR, TR in font space (y down)
+                let pos = [[x0, y0, 0.0], [x0, y1, 0.0], [x1, y1, 0.0], [x1, y0, 0.0]].map(|p| pose.apply(p));
+                let [tw, th] = g.tex_size;
+                let st = [[u0, v0], [u0, v0 + ch], [u0 + cw, v0 + ch], [u0 + cw, v0]].map(|[u, v]| [u / tw, 1.0 - v / th]);
+                // the text faces the sign's front; fix the winding the y-flip mirrored
+                let e1 = [pos[1][0] - pos[0][0], pos[1][1] - pos[0][1], pos[1][2] - pos[0][2]];
+                let e2 = [pos[3][0] - pos[0][0], pos[3][1] - pos[0][1], pos[3][2] - pos[0][2]];
+                let nrm = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+                let q =
+                    if nrm[0] * facing[0] + nrm[1] * facing[1] + nrm[2] * facing[2] < 0.0 { ([pos[0], pos[3], pos[2], pos[1]], [st[0], st[3], st[2], st[1]]) } else { (pos, st) };
+                let layers = vec![Layer { tex: g.tex.clone(), tint: Some(rgb) }];
+                match by_tex.iter_mut().find(|e| e.layers == layers) {
+                    Some(e) => e.quads.push(q),
+                    None => by_tex.push(Extra { layers, kind: glowing.then_some(MatKind::Glow), quads: vec![q] }),
+                }
+                stats.glyphs += 1;
+            }
+            x += adv;
+        }
+    }
+    by_tex
+}
+
 /// All extras for one block entity.
 pub fn extras(s: &BlockState, tag: &Tag, font: Option<&Font>, stats: &mut Stats) -> Vec<Extra> {
     let n = s.short_name();
     let mut out = Vec::new();
-    // ---- sign text ----
-    let wood = n.strip_suffix("_wall_sign").or_else(|| n.strip_suffix("_sign")).filter(|w| WOODS.contains(w));
-    if let (Some(_), Some(font)) = (wood, font) {
+    let facing_yaw = |f: &str| match f {
+        "west" => 90.0,
+        "north" => 180.0,
+        "east" => 270.0,
+        _ => 0.0,
+    };
+
+    // ---- hanging sign text (both ceiling and wall have front & back text) ----
+    let hanging_wood = n.strip_suffix("_wall_hanging_sign").or_else(|| n.strip_suffix("_hanging_sign")).filter(|w| WOODS.contains(w));
+    if let (Some(_), Some(font)) = (hanging_wood, font) {
+        let wall = n.ends_with("_wall_hanging_sign");
+        let rot = if wall { facing_yaw(s.prop("facing").unwrap_or("south")) } else { s.prop("rotation").and_then(|r| r.parse::<f32>().ok()).unwrap_or(0.0) * 22.5 };
+        let f = 0.015625 * (2.0 / 3.0) * 0.9;
+        for (side, key) in [(0.0, "front_text"), (180.0, "back_text")] {
+            let Some(t) = tag.get(key) else { continue };
+            let pose = Pose::id().tr(0.5, 5.0 / 16.0, 0.5).ry(-rot).ry(side).tr(0.0, 0.0, 1.0 / 16.0 + 0.004).sc(f, -f, f);
+            out.extend(render_sign_text(pose, t, font, stats));
+        }
+    } else if let (Some(_), Some(font)) = (n.strip_suffix("_wall_sign").or_else(|| n.strip_suffix("_sign")).filter(|w| WOODS.contains(w)), font) {
+        // ---- sign text ----
         let wall = n.ends_with("_wall_sign");
-        let rot = if wall {
-            match s.prop("facing").unwrap_or("south") {
-                "west" => 90.0,
-                "north" => 180.0,
-                "east" => 270.0,
-                _ => 0.0,
-            }
-        } else {
-            s.prop("rotation").and_then(|r| r.parse::<f32>().ok()).unwrap_or(0.0) * 22.5
-        };
+        let rot = if wall { facing_yaw(s.prop("facing").unwrap_or("south")) } else { s.prop("rotation").and_then(|r| r.parse::<f32>().ok()).unwrap_or(0.0) * 22.5 };
         let k = 2.0 / 3.0;
         for (side, key) in [(0.0, "front_text"), (180.0, "back_text")] {
             if wall && side != 0.0 {
                 continue; // the back of a wall sign faces the wall
             }
             let Some(t) = tag.get(key) else { continue };
-            let lines: Vec<String> = t.get("messages").and_then(Tag::as_list).into_iter().flatten().map(component_text).collect();
-            if lines.iter().all(|l| l.trim().is_empty()) {
-                continue;
-            }
-            let dye = t.get("color").and_then(Tag::as_str).unwrap_or("black");
-            let glowing = t.get("has_glowing_text").and_then(Tag::as_i64).unwrap_or(0) != 0;
-            let rgb = sign_text_rgb(dye, glowing);
-            // SignRenderer: translateSign, (back: rotate 180), translateSignText, scale(f, -f, f)
             let mut pose = Pose::id().tr(0.5, 0.75 * k, 0.5).ry(-rot);
             if wall {
                 pose = pose.tr(0.0, -0.3125, -0.4375);
             }
             let f = 0.015625 * k;
             let pose = pose.ry(side).tr(0.0, 0.33333334, 0.046666667).sc(f, -f, f);
-            let front = pose.apply([0.0, 0.0, 1.0]);
-            let origin = pose.apply([0.0; 3]);
-            let facing = [front[0] - origin[0], front[1] - origin[1], front[2] - origin[2]];
-            let mut by_tex: Vec<Extra> = Vec::new();
-            for (i, line) in lines.iter().enumerate().take(4) {
-                let mut x = -font.width(line) / 2.0;
-                let y = i as f32 * 10.0 - 20.0;
-                for c in line.chars() {
-                    let Some(adv) = font.advance(c) else {
-                        stats.missing += 1;
-                        continue;
-                    };
-                    if let Some(g) = font.glyph(c) {
-                        let [u0, v0, cw, ch] = g.cell;
-                        let (x0, x1) = (x, x + cw * g.scale);
-                        let (y0, y1) = (y + g.top, y + g.top + ch * g.scale);
-                        // TL, BL, BR, TR in font space (y down)
-                        let pos = [[x0, y0, 0.0], [x0, y1, 0.0], [x1, y1, 0.0], [x1, y0, 0.0]].map(|p| pose.apply(p));
-                        let [tw, th] = g.tex_size;
-                        let st = [[u0, v0], [u0, v0 + ch], [u0 + cw, v0 + ch], [u0 + cw, v0]].map(|[u, v]| [u / tw, 1.0 - v / th]);
-                        // the text faces the sign's front; fix the winding the y-flip mirrored
-                        let e1 = [pos[1][0] - pos[0][0], pos[1][1] - pos[0][1], pos[1][2] - pos[0][2]];
-                        let e2 = [pos[3][0] - pos[0][0], pos[3][1] - pos[0][1], pos[3][2] - pos[0][2]];
-                        let nrm = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
-                        let q = if nrm[0] * facing[0] + nrm[1] * facing[1] + nrm[2] * facing[2] < 0.0 {
-                            ([pos[0], pos[3], pos[2], pos[1]], [st[0], st[3], st[2], st[1]])
-                        } else {
-                            (pos, st)
-                        };
-                        let layers = vec![Layer { tex: g.tex.clone(), tint: Some(rgb) }];
-                        match by_tex.iter_mut().find(|e| e.layers == layers) {
-                            Some(e) => e.quads.push(q),
-                            None => by_tex.push(Extra { layers, kind: glowing.then_some(MatKind::Glow), quads: vec![q] }),
-                        }
-                        stats.glyphs += 1;
-                    }
-                    x += adv;
-                }
-            }
-            out.extend(by_tex);
+            out.extend(render_sign_text(pose, t, font, stats));
         }
     }
     // ---- banner flag with patterns ----
@@ -183,6 +188,37 @@ pub fn extras(s: &BlockState, tag: &Tag, font: Option<&Font>, stats: &mut Stats)
         }
         if let Some(part) = banner_flag_part(s) {
             out.push(Extra { layers, kind: None, quads: part_quads(&part) });
+        }
+    }
+
+    // ---- decorated pot sherds (back, left, right, front) ----
+    if n == "decorated_pot"
+        && let Some(sherds) = tag.get("sherds").and_then(Tag::as_list)
+    {
+        let yaw = match s.prop("facing").unwrap_or("north") {
+            "west" => 90.0,
+            "north" => 180.0,
+            "east" => 270.0,
+            _ => 0.0,
+        };
+        let pose = Pose::id().tr(0.5, 0.0, 0.5).ry(-yaw);
+        let e = 0.002f32;
+        let (a, b) = (7.0 / 16.0, 7.0 / 16.0 + e);
+        // Local faces (facing=south default): back (-Z), left (-X), right (+X), front (+Z)
+        let faces: [[[f32; 3]; 4]; 4] = [
+            [[a, 1.0, -b], [a, 0.0, -b], [-a, 0.0, -b], [-a, 1.0, -b]], // back
+            [[-b, 1.0, -a], [-b, 0.0, -a], [-b, 0.0, a], [-b, 1.0, a]], // left
+            [[b, 1.0, a], [b, 0.0, a], [b, 0.0, -a], [b, 1.0, -a]],     // right
+            [[-a, 1.0, b], [-a, 0.0, b], [a, 0.0, b], [a, 1.0, b]],     // front
+        ];
+        let uv = [[1.0 / 16.0, 1.0], [1.0 / 16.0, 0.0], [15.0 / 16.0, 0.0], [15.0 / 16.0, 1.0]];
+        for (i, item) in sherds.iter().enumerate().take(4) {
+            let Some(id) = item.as_str() else { continue };
+            let (ns, short) = crate::assets::split_id(id);
+            let Some(pat) = short.strip_suffix("_pottery_sherd") else { continue };
+            let tex = format!("{ns}:entity/decorated_pot/{pat}_pottery_pattern");
+            let pos = faces[i].map(|p| pose.apply(p));
+            out.push(Extra { layers: vec![Layer { tex, tint: None }], kind: None, quads: vec![(pos, uv)] });
         }
     }
     out
@@ -269,5 +305,34 @@ mod tests {
         let id = m.get(&a, &layers, None).unwrap();
         assert!(m.list[id as usize].name.len() <= 64, "{}", m.list[id as usize].name);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hanging_sign_and_decorated_pot_extras() {
+        let sherds = Tag::List(vec![
+            Tag::String("minecraft:brick".into()),
+            Tag::String("minecraft:angler_pottery_sherd".into()),
+            Tag::String("minecraft:brick".into()),
+            Tag::String("minecraft:skull_pottery_sherd".into()),
+        ]);
+        let pot_tag = Tag::Compound(vec![("sherds".into(), sherds)]);
+        let mut stats = Stats { glyphs: 0, missing: 0 };
+        let ex = extras(&st("decorated_pot", &[("facing", "south")]), &pot_tag, None, &mut stats);
+        assert_eq!(ex.len(), 2);
+        assert_eq!(ex[0].layers[0].tex, "minecraft:entity/decorated_pot/angler_pottery_pattern");
+        assert_eq!(ex[1].layers[0].tex, "minecraft:entity/decorated_pot/skull_pottery_pattern");
+
+        let Some(j) = crate::world::find_client_jar("26.1.2") else { return };
+        let mut a = crate::assets::Assets::empty();
+        a.push(&j).unwrap();
+        let font = Font::load(&a, "minecraft:default");
+        let mut hstats = Stats { glyphs: 0, missing: 0 };
+        let mut tag = sign_tag(&["Front", "", "", ""], "white", false);
+        if let Tag::Compound(ref mut fs) = tag {
+            fs.push(("back_text".into(), Tag::Compound(vec![("messages".into(), Tag::List(vec![Tag::String("Back".into())])), ("color".into(), Tag::String("black".into()))])));
+        }
+        let hex = extras(&st("oak_wall_hanging_sign", &[("facing", "south")]), &tag, Some(&font), &mut hstats);
+        assert!(hstats.glyphs >= 9, "both front and back text rendered on wall hanging sign: {}", hstats.glyphs);
+        assert!(!hex.is_empty());
     }
 }

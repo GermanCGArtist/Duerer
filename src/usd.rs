@@ -21,11 +21,6 @@
 //!   its tile layer chunks/r.X.Z/t.X.Z.usdc (v0.1.12/13: one payload per chunk layer) (chunk meshes bind to chunk-local `Looks` materials, see `look_names`), and
 //!   overview/r.X.Z.usdc holds the coarsest LOD merged per 8x8-chunk tile (always loaded,
 //!   authored invisible). Non-LOD exports keep the reference layout below.
-//! TODO(usdc): binary crate output (smaller, faster to load).
-//! TODO(materialx): add a MaterialX (ND_standard_surface / open_pbr) network next to the
-//!   UsdPreviewSurface one.
-//! TODO(caeser): customLayerData carries world/time info so the timelapse tool can match
-//!   exports; incremental export can compare chunk LastUpdate/InhabitedTime per layer.
 
 use crate::mesh::MeshBuf;
 use crate::textures::{MatKind, Material};
@@ -34,11 +29,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 pub fn prim_coord(v: i32) -> String {
-    if v < 0 {
-        format!("m{}", -v)
-    } else {
-        v.to_string()
-    }
+    if v < 0 { format!("m{}", -v) } else { v.to_string() }
 }
 
 fn header(s: &mut String, extra: &str) {
@@ -154,11 +145,7 @@ fn y_range(variants: &[Variant]) -> (i32, i32) {
         lo = lo.min(a[1]);
         hi = hi.max(b[1]);
     }
-    if lo <= hi {
-        (lo.floor() as i32, hi.ceil() as i32)
-    } else {
-        (0, 0)
-    }
+    if lo <= hi { (lo.floor() as i32, hi.ceil() as i32) } else { (0, 0) }
 }
 
 fn lod_center(variants: &[Variant]) -> [f32; 3] {
@@ -203,11 +190,7 @@ mod data {
         SPath::new(s).map_err(|e| anyhow::anyhow!("bad path {s}: {e:?}"))
     }
     fn z(v: f32) -> f32 {
-        if v == 0.0 {
-            0.0
-        } else {
-            v
-        }
+        if v == 0.0 { 0.0 } else { v }
     }
     pub fn v3(a: &[[f32; 3]]) -> Value {
         Value::Vec3fVec(a.iter().map(|p| Vec3f { x: z(p[0]), y: z(p[1]), z: z(p[2]) }).collect())
@@ -511,7 +494,10 @@ pub fn chunk_text(cx: i32, cz: i32, variants: &[Variant], lod: LodThresholds) ->
             mesh_text(&mut s, mat, m, Some("/World/Materials"));
         }
     } else {
-        let _ = write!(s, "\n            def Xform \"Lod\" (\n                prepend apiSchemas = [\"LODRootAPI\"]\n            )\n            {{\n                int lod:default:index = 0\n                rel lod:heuristics = </World/Chunks/{name}/LodDistance>\n");
+        let _ = write!(
+            s,
+            "\n            def Xform \"Lod\" (\n                prepend apiSchemas = [\"LODRootAPI\"]\n            )\n            {{\n                int lod:default:index = 0\n                rel lod:heuristics = </World/Chunks/{name}/LodDistance>\n"
+        );
         for (i, (vname, meshes)) in variants.iter().enumerate() {
             let _ = writeln!(s, "\n                def Xform \"{vname}\"\n                {{");
             if i > 0 {
@@ -786,21 +772,33 @@ fn write_cycles_network(s: &mut String, m: &Material, base: &str, water_opacity:
     }
     s.push_str("                token outputs:BSDF\n            }\n");
     if let Some(file) = &m.file {
-        let _ = write!(s, "\n            def Shader \"CyclesUV\"\n            {{\n                uniform token info:id = \"cycles_uvmap\"\n                string inputs:attribute = \"st\"\n                float3 outputs:UV\n            }}\n");
+        let _ = write!(
+            s,
+            "\n            def Shader \"CyclesUV\"\n            {{\n                uniform token info:id = \"cycles_uvmap\"\n                string inputs:attribute = \"st\"\n                float3 outputs:UV\n            }}\n"
+        );
         tex(s, "CyclesTex", file);
         if matches!(m.kind, MatKind::Cutout | MatKind::Glow) {
-            let _ = write!(s, "\n            def Shader \"CyclesCutout\"\n            {{\n                uniform token info:id = \"cycles_math\"\n                token inputs:math_type = \"greater_than\"\n                float inputs:value1.connect = <{base}/CyclesTex.outputs:alpha>\n                float inputs:value2 = 0.5\n                float outputs:value\n            }}\n");
+            let _ = write!(
+                s,
+                "\n            def Shader \"CyclesCutout\"\n            {{\n                uniform token info:id = \"cycles_math\"\n                token inputs:math_type = \"greater_than\"\n                float inputs:value1.connect = <{base}/CyclesTex.outputs:alpha>\n                float inputs:value2 = 0.5\n                float outputs:value\n            }}\n"
+            );
         }
         if let Some((efile, _)) = &m.emissive {
             tex(s, "CyclesEmission", efile);
         }
         if let Some(of) = orm {
             tex_raw(s, "CyclesORM", of);
-            let _ = write!(s, "\n            def Shader \"CyclesORMSep\"\n            {{\n                uniform token info:id = \"cycles_separate_color\"\n                color3f inputs:color.connect = <{base}/CyclesORM.outputs:color>\n                float outputs:r\n                float outputs:g\n                float outputs:b\n            }}\n");
+            let _ = write!(
+                s,
+                "\n            def Shader \"CyclesORMSep\"\n            {{\n                uniform token info:id = \"cycles_separate_color\"\n                color3f inputs:color.connect = <{base}/CyclesORM.outputs:color>\n                float outputs:r\n                float outputs:g\n                float outputs:b\n            }}\n"
+            );
         }
         if let Some(nf) = nrm {
             tex_raw(s, "CyclesNormalTex", nf);
-            let _ = write!(s, "\n            def Shader \"CyclesNormalMap\"\n            {{\n                uniform token info:id = \"cycles_normal_map\"\n                token inputs:space = \"tangent\"\n                string inputs:attribute = \"st\"\n                color3f inputs:color.connect = <{base}/CyclesNormalTex.outputs:color>\n                normal3f outputs:normal\n            }}\n");
+            let _ = write!(
+                s,
+                "\n            def Shader \"CyclesNormalMap\"\n            {{\n                uniform token info:id = \"cycles_normal_map\"\n                token inputs:space = \"tangent\"\n                string inputs:attribute = \"st\"\n                color3f inputs:color.connect = <{base}/CyclesNormalTex.outputs:color>\n                normal3f outputs:normal\n            }}\n"
+            );
         }
     }
 }
@@ -853,7 +851,10 @@ pub fn write_materials(path: &Path, mats: &[Material], water_opacity: f32, bind_
         };
         if m.orm_map.is_some() && m.file.is_some() {
             // resource pack PBR (LabPBR, converted): occlusion / roughness / metallic in R / G / B
-            let _ = writeln!(s, "                float inputs:roughness.connect = <{base}/ORM.outputs:g>\n                float inputs:metallic.connect = <{base}/ORM.outputs:b>\n                float inputs:occlusion.connect = <{base}/ORM.outputs:r>\n                float inputs:ior = {ior}");
+            let _ = writeln!(
+                s,
+                "                float inputs:roughness.connect = <{base}/ORM.outputs:g>\n                float inputs:metallic.connect = <{base}/ORM.outputs:b>\n                float inputs:occlusion.connect = <{base}/ORM.outputs:r>\n                float inputs:ior = {ior}"
+            );
         } else {
             let _ = writeln!(s, "                float inputs:roughness = {rough}\n                float inputs:metallic = 0\n                float inputs:ior = {ior}");
         }
@@ -871,7 +872,10 @@ pub fn write_materials(path: &Path, mats: &[Material], water_opacity: f32, bind_
                 let _ = writeln!(s, "                float inputs:opacity = {water_opacity}");
             }
             (MatKind::Glow, Some(_)) => {
-                let _ = writeln!(s, "                float inputs:opacity.connect = <{base}/Texture.outputs:a>\n                float inputs:opacityThreshold = 0.5\n                color3f inputs:emissiveColor.connect = <{base}/Texture.outputs:rgb>");
+                let _ = writeln!(
+                    s,
+                    "                float inputs:opacity.connect = <{base}/Texture.outputs:a>\n                float inputs:opacityThreshold = 0.5\n                color3f inputs:emissiveColor.connect = <{base}/Texture.outputs:rgb>"
+                );
             }
             (MatKind::Lava, Some(_)) if m.emissive.is_none() => {
                 let _ = writeln!(s, "                color3f inputs:emissiveColor.connect = <{base}/Texture.outputs:rgb>");
@@ -923,6 +927,155 @@ pub fn write_materials(path: &Path, mats: &[Material], water_opacity: f32, bind_
                 n = m.name
             );
         }
+    }
+    s.push_str("    }\n}\n");
+    std::fs::write(path, &s)?;
+    Ok(s.len() as u64)
+}
+
+/// Structured root stage `customLayerData` metadata.
+pub struct StageMetadata<'a> {
+    pub duerer_version: &'a str,
+    pub mc_version: &'a str,
+    pub data_version: i32,
+    pub dimension: &'a str,
+    pub source_kind: &'a str,
+    pub world: &'a str,
+    pub command: &'a str,
+}
+
+/// Format root-layer `customLayerData` and `doc` header lines.
+pub fn format_custom_layer_data(m: &StageMetadata<'_>) -> String {
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    format!(
+        "    customLayerData = {{\n        string duererVersion = \"{}\"\n        string mcVersion = \"{}\"\n        int dataVersion = {}\n        string dimension = \"{}\"\n        string sourceKind = \"{}\"\n        bool stageCompatible = true\n        string world = \"{}\"\n        string command = \"{}\"\n    }}\n    doc = \"Exported by Duerer. Y-up, 1 unit = 1 block = 1 m, Minecraft world coordinates.\"\n",
+        esc(m.duerer_version),
+        esc(m.mc_version),
+        m.data_version,
+        esc(m.dimension),
+        esc(m.source_kind),
+        esc(m.world),
+        esc(m.command)
+    )
+}
+
+/// Write `lights.usda` containing Sun (`DistantLight`), Sky (`DomeLight`), and optional `SphereLight`s.
+pub fn write_lights_layer(path: &Path, point_lights: &[crate::light::UsdPointLight]) -> Result<u64> {
+    let mut s = String::from(
+        "#usda 1.0\n(\n    defaultPrim = \"World\"\n    metersPerUnit = 1\n    upAxis = \"Y\"\n)\n\nover \"World\"\n{\n    def Scope \"Lights\"\n    {\n        def DistantLight \"Sun\"\n        {\n            float inputs:angle = 1\n            color3f inputs:color = (1, 0.96, 0.9)\n            float inputs:intensity = 1\n            float3 xformOp:rotateXYZ = (-50, 35, 0)\n            uniform token[] xformOpOrder = [\"xformOp:rotateXYZ\"]\n        }\n\n        def DomeLight \"Sky\"\n        {\n            float inputs:intensity = 0.25\n            asset inputs:texture:file = @./textures/sky.png@\n            token inputs:texture:format = \"latlong\"\n        }\n",
+    );
+    for (i, l) in point_lights.iter().enumerate() {
+        let _ = write!(
+            s,
+            "\n        def SphereLight \"BlockLight_{i}\"\n        {{\n            color3f inputs:color = ({}, {}, {})\n            float inputs:intensity = {}\n            float inputs:radius = {}\n            double3 xformOp:translate = ({}, {}, {})\n            uniform token[] xformOpOrder = [\"xformOp:translate\"]\n        }}\n",
+            l.color[0], l.color[1], l.color[2], l.intensity, l.radius, l.pos[0], l.pos[1], l.pos[2]
+        );
+    }
+    s.push_str("    }\n}\n");
+    std::fs::write(path, &s)?;
+    Ok(s.len() as u64)
+}
+
+fn write_mtlx_network(s: &mut String, m: &Material, base: &str, water_opacity: f32) {
+    let pbr = m.file.is_some();
+    let (orm, nrm) = (m.orm_map.as_ref().filter(|_| pbr), m.normal_map.as_ref().filter(|_| pbr));
+    let (rough, ior) = match m.kind {
+        MatKind::Water => (0.05, 1.33),
+        MatKind::Translucent => (0.1, 1.5),
+        _ => (0.9, 1.5),
+    };
+    let _ = write!(
+        s,
+        "\n            def Shader \"MtlxSurface\"\n            {{\n                uniform token info:id = \"ND_standard_surface_surfaceshader\"\n                float inputs:base = 1\n                float inputs:specular_IOR = {ior}\n"
+    );
+    let c = m.color;
+    match &m.file {
+        Some(_) => {
+            let _ = writeln!(s, "                color3f inputs:base_color.connect = <{base}/MtlxTex.outputs:out>");
+        }
+        None => {
+            let _ = writeln!(s, "                color3f inputs:base_color = ({}, {}, {})", c[0], c[1], c[2]);
+        }
+    }
+    if orm.is_some() {
+        let _ = writeln!(
+            s,
+            "                float inputs:specular_roughness.connect = <{base}/MtlxORMSep.outputs:outg>\n                float inputs:metalness.connect = <{base}/MtlxORMSep.outputs:outb>"
+        );
+    } else {
+        let _ = writeln!(s, "                float inputs:specular_roughness = {rough}\n                float inputs:metalness = 0");
+    }
+    if nrm.is_some() {
+        let _ = writeln!(s, "                vector3f inputs:normal.connect = <{base}/MtlxNormalMap.outputs:out>");
+    }
+    match (m.kind, m.file.is_some()) {
+        (MatKind::Cutout | MatKind::Glow | MatKind::Translucent, true) => {
+            let _ = writeln!(s, "                float inputs:opacity.connect = <{base}/MtlxAlpha.outputs:out>");
+        }
+        (MatKind::Water, _) => {
+            let _ = writeln!(s, "                float inputs:transmission = {}", (1.0 - water_opacity).clamp(0.0, 1.0));
+        }
+        _ => {}
+    }
+    if let Some((_, k)) = &m.emissive {
+        let _ = writeln!(s, "                color3f inputs:emission_color.connect = <{base}/MtlxEmission.outputs:out>\n                float inputs:emission = {k}");
+    } else if m.kind == MatKind::Glow && m.file.is_some() {
+        let _ = writeln!(s, "                color3f inputs:emission_color.connect = <{base}/MtlxTex.outputs:out>\n                float inputs:emission = 1");
+    } else if m.kind == MatKind::Lava && m.file.is_none() {
+        let _ = writeln!(s, "                color3f inputs:emission_color = ({}, {}, {})\n                float inputs:emission = 1", c[0], c[1], c[2]);
+    }
+    s.push_str("                token outputs:out\n            }\n");
+
+    let img_color3 = |s: &mut String, name: &str, file: &str, cs: &str| {
+        let _ = write!(
+            s,
+            "\n            def Shader \"{name}\"\n            {{\n                uniform token info:id = \"ND_image_color3\"\n                asset inputs:file = @./{file}@\n                string inputs:colorSpace = \"{cs}\"\n                string inputs:uaddressmode = \"periodic\"\n                string inputs:vaddressmode = \"periodic\"\n                string inputs:filtertype = \"closest\"\n                float2 inputs:texcoord.connect = <{base}/MtlxST.outputs:out>\n                color3f outputs:out\n            }}\n"
+        );
+    };
+    if let Some(file) = &m.file {
+        let _ = write!(
+            s,
+            "\n            def Shader \"MtlxST\"\n            {{\n                uniform token info:id = \"ND_geompropvalue_vector2\"\n                string inputs:geomprop = \"st\"\n                float2 outputs:out\n            }}\n"
+        );
+        img_color3(s, "MtlxTex", file, "srgb_texture");
+        if matches!(m.kind, MatKind::Cutout | MatKind::Glow | MatKind::Translucent) {
+            let _ = write!(
+                s,
+                "\n            def Shader \"MtlxAlpha\"\n            {{\n                uniform token info:id = \"ND_image_float\"\n                asset inputs:file = @./{file}@\n                string inputs:uaddressmode = \"periodic\"\n                string inputs:vaddressmode = \"periodic\"\n                string inputs:filtertype = \"closest\"\n                float2 inputs:texcoord.connect = <{base}/MtlxST.outputs:out>\n                float outputs:out\n            }}\n"
+            );
+        }
+        if let Some((efile, _)) = &m.emissive {
+            img_color3(s, "MtlxEmission", efile, "srgb_texture");
+        }
+        if let Some(of) = orm {
+            img_color3(s, "MtlxORM", of, "raw");
+            let _ = write!(
+                s,
+                "\n            def Shader \"MtlxORMSep\"\n            {{\n                uniform token info:id = \"ND_separate3_color3\"\n                color3f inputs:in.connect = <{base}/MtlxORM.outputs:out>\n                float outputs:outr\n                float outputs:outg\n                float outputs:outb\n            }}\n"
+            );
+        }
+        if let Some(nf) = nrm {
+            img_color3(s, "MtlxNormalTex", nf, "raw");
+            let _ = write!(
+                s,
+                "\n            def Shader \"MtlxNormalMap\"\n            {{\n                uniform token info:id = \"ND_normalmap\"\n                vector3f inputs:in.connect = <{base}/MtlxNormalTex.outputs:out>\n                string inputs:space = \"tangent\"\n                float inputs:scale = 1\n                vector3f outputs:out\n            }}\n"
+            );
+        }
+    }
+}
+
+/// `materials_mtlx.usda`: overs adding a MaterialX (`mtlx` render context) network to every material.
+pub fn write_mtlx_materials(path: &Path, mats: &[Material], water_opacity: f32) -> Result<u64> {
+    let mut s = String::new();
+    header(&mut s, "");
+    s.push_str("over \"World\"\n{\n    over \"Materials\"\n    {\n");
+    let mut mats: Vec<&Material> = mats.iter().collect();
+    mats.sort_by(|a, b| a.name.cmp(&b.name));
+    for m in mats {
+        let base = format!("/World/Materials/{}", m.name);
+        let _ = write!(s, "        over \"{}\"\n        {{\n            token outputs:mtlx:surface.connect = <{base}/MtlxSurface.outputs:out>\n", m.name);
+        write_mtlx_network(&mut s, m, &base, water_opacity);
+        s.push_str("        }\n\n");
     }
     s.push_str("    }\n}\n");
     std::fs::write(path, &s)?;
@@ -997,5 +1150,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn materialx_lights_and_custom_layer_data_parse_cleanly() {
+        let dir = std::env::temp_dir().join(format!("duerer_usd_mtlx_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut m = mat("iron_block");
+        m.file = Some("textures/iron_block.png".into());
+        m.kind = MatKind::Cutout;
+        m.normal_map = Some("textures/iron_block_n.png".into());
+        m.orm_map = Some("textures/iron_block_orm.png".into());
+
+        let mtlx_path = dir.join("materials_mtlx.usda");
+        write_mtlx_materials(&mtlx_path, &[m], 0.85).unwrap();
+        let mtlx_text = std::fs::read_to_string(&mtlx_path).unwrap();
+        assert!(mtlx_text.contains("ND_standard_surface_surfaceshader"));
+        assert!(mtlx_text.contains("ND_image_color3"));
+        assert!(mtlx_text.contains("ND_image_float"));
+        assert!(mtlx_text.contains("ND_normalmap"));
+        LayerRegistry::find_by_id("usda").unwrap().read_bytes(mtlx_text.into_bytes().into(), "materials_mtlx.usda").unwrap();
+
+        let lights_path = dir.join("lights.usda");
+        write_lights_layer(&lights_path, &[crate::light::UsdPointLight { pos: [1.5, 64.65, 2.5], color: [1.0, 0.78, 0.45], intensity: 0.56, radius: 0.12 }]).unwrap();
+        let lights_text = std::fs::read_to_string(&lights_path).unwrap();
+        assert!(lights_text.contains("SphereLight \"BlockLight_0\""));
+        LayerRegistry::find_by_id("usda").unwrap().read_bytes(lights_text.into_bytes().into(), "lights.usda").unwrap();
+
+        let custom = format_custom_layer_data(&StageMetadata {
+            duerer_version: "0.6.0",
+            mc_version: "26.3",
+            data_version: 4790,
+            dimension: "overworld",
+            source_kind: "world",
+            world: "test",
+            command: "duerer export",
+        });
+        assert!(custom.contains("duererVersion = \"0.6.0\""));
+        assert!(custom.contains("sourceKind = \"world\""));
+        assert!(custom.contains("stageCompatible = true"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

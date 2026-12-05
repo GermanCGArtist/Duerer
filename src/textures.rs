@@ -12,7 +12,7 @@
 //!   Later: write all frames + a time-sampled `inputs:file` or a UDIM-like sequence
 //!   so Caeser timelapses can animate water/lava/fire.
 
-use crate::assets::{split_id, Assets};
+use crate::assets::{Assets, split_id};
 use anyhow::Result;
 use image::RgbaImage;
 use std::collections::{HashMap, HashSet};
@@ -203,11 +203,7 @@ impl Materials {
         let img = assets.read(&format!("assets/{ns}/textures/{p}.png")).and_then(|b| image::load_from_memory(&b).ok()).map(|i| i.to_rgba8());
         let img = img.map(|i| {
             let (w, h) = i.dimensions();
-            if h > w && h % w == 0 {
-                image::imageops::crop_imm(&i, 0, 0, w, w).to_image()
-            } else {
-                i
-            }
+            if h > w && h % w == 0 { image::imageops::crop_imm(&i, 0, 0, w, w).to_image() } else { i }
         });
         self.images.insert(tex.to_string(), img.clone());
         img
@@ -358,21 +354,13 @@ impl Materials {
                 let out = self.out_root.join(&rel);
                 let scale = self.scale;
                 let up = |i: &RgbaImage| -> RgbaImage {
-                    if scale > 1 {
-                        image::imageops::resize(i, i.width() * scale, i.height() * scale, image::imageops::FilterType::Nearest)
-                    } else {
-                        i.clone()
-                    }
+                    if scale > 1 { image::imageops::resize(i, i.width() * scale, i.height() * scale, image::imageops::FilterType::Nearest) } else { i.clone() }
                 };
                 // LabPBR maps of the base layer (first layer of the stack), sized like the albedo
                 let base_tex = layers.first().map(|l| l.tex.clone()).unwrap_or_default();
                 let (nmap, smap) = if self.pbr && !base_tex.is_empty() {
                     let fit = |m: RgbaImage| {
-                        if m.dimensions() != img.dimensions() {
-                            image::imageops::resize(&m, img.width(), img.height(), image::imageops::FilterType::Nearest)
-                        } else {
-                            m
-                        }
+                        if m.dimensions() != img.dimensions() { image::imageops::resize(&m, img.width(), img.height(), image::imageops::FilterType::Nearest) } else { m }
                     };
                     (self.load_opt(assets, &format!("{base_tex}_n")).map(fit), self.load_opt(assets, &format!("{base_tex}_s")).map(fit))
                 } else {

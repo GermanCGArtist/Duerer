@@ -119,11 +119,22 @@ fn fs_ao_blur(i: FOut) -> @location(0) vec4<f32> {
     return vec4<f32>(sum / max(wsum, 1e-4));
 }
 
-// ---- composite (deferred lighting): sun * shadow + ambient * AO + emission, sky, fog ----
+// ---- composite (deferred lighting): sun * shadow + ambient * AO + PBR GGX + emission, sky, fog ----
 @group(1) @binding(2) var albedo_tex: texture_2d<f32>;
 @group(1) @binding(3) var normal_tex: texture_2d<f32>;
 @group(1) @binding(4) var lin: sampler;
 @group(1) @binding(9) var emis_tex: texture_2d<f32>;
+@group(1) @binding(10) var orm_tex: texture_2d<f32>;
+
+const PI: f32 = 3.14159265;
+
+fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+    return f0 + (1.0 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+    return f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
 
 @fragment
 fn fs_composite(i: FOut) -> @location(0) vec4<f32> {
@@ -135,13 +146,52 @@ fn fs_composite(i: FOut) -> @location(0) vec4<f32> {
     }
     let albedo = textureLoad(albedo_tex, c, 0).rgb;
     let n = normalize(textureLoad(normal_tex, c, 0).xyz * 2.0 - 1.0);
-    let ao = mix(1.0, textureSampleLevel(ao_in, lin, i.uv, 0.0).r, g.misc.w);
+    let orm = textureLoad(orm_tex, c, 0);
+    let ssao = mix(1.0, textureSampleLevel(ao_in, lin, i.uv, 0.0).r, g.misc.w);
+    let ao = ssao * orm.r;
     let ndl = max(dot(n, g.sun.xyz), 0.0);
     var sh = 0.0;
     if (ndl > 0.0) {
         sh = shadow_at(p.xyz, n);
     }
-    let col = albedo * (g.sun_color.rgb * g.sun_color.w * ndl * sh + ambient(n) * ao) + textureLoad(emis_tex, c, 0).rgb;
+    let emis = textureLoad(emis_tex, c, 0).rgb;
+    var col: vec3<f32>;
+    if (g.params.z > 0.5 && orm.a >= 0.5) {
+        let roughness = clamp(orm.g, 0.04, 1.0);
+        let metallic = clamp(orm.b, 0.0, 1.0);
+        let v = normalize(-p.xyz);
+        let l = g.sun.xyz;
+        let h = normalize(v + l);
+        let ndv = max(dot(n, v), 1e-4);
+        let ndh = max(dot(n, h), 0.0);
+        let vdh = max(dot(v, h), 0.0);
+        let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+
+        let a = roughness * roughness;
+        let a2 = a * a;
+        let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+        let d_ggx = a2 / max(PI * denom * denom, 1e-5);
+        let k = (roughness + 1.0);
+        let k_dir = (k * k) * 0.125;
+        let g1_v = ndv / (ndv * (1.0 - k_dir) + k_dir);
+        let g1_l = max(ndl, 1e-4) / (max(ndl, 1e-4) * (1.0 - k_dir) + k_dir);
+        let g_vis = g1_v * g1_l;
+        let f_sun = fresnel_schlick(vdh, f0);
+        let spec_sun = min((d_ggx * g_vis * f_sun) / max(4.0 * ndv * max(ndl, 1e-4), 1e-4), vec3<f32>(32.0));
+        let kd = (vec3<f32>(1.0) - f_sun) * (1.0 - metallic);
+        let direct = (kd * albedo + spec_sun * PI * 0.35) * g.sun_color.rgb * g.sun_color.w * ndl * sh;
+
+        let f_env = fresnel_schlick_roughness(ndv, f0, roughness);
+        let kd_env = (1.0 - f_env) * (1.0 - metallic);
+        let refl_dir = reflect(-v, n);
+        let sky_refl = fog_color(vec3<f32>(refl_dir.x, max(refl_dir.y, -0.25), refl_dir.z));
+        let smoothness = (1.0 - roughness) * (1.0 - roughness);
+        let env_light = mix(ambient(n), sky_refl * (0.45 + 0.55 * max(refl_dir.y, 0.0)), smoothness);
+        let ibl = (kd_env * albedo * ambient(n) + f_env * env_light) * ao;
+        col = direct + ibl + emis;
+    } else {
+        col = albedo * (g.sun_color.rgb * g.sun_color.w * ndl * sh + ambient(n) * ao) + emis;
+    }
     return vec4<f32>(apply_fog(col, p.xyz), 1.0);
 }
 

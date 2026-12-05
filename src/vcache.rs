@@ -25,9 +25,9 @@
 //! of each chunk, then each coarse level) with the same rules as `lod.rs` (volume >= 3/8, half the
 //! side covered = wall, water surface, representative = most common top material of the top layer).
 
-use crate::greedy::{merge_info, Greedy};
+use crate::greedy::{Greedy, merge_info};
 use crate::mesh::MeshBuf;
-use crate::model::{face_corners, Dir};
+use crate::model::{Dir, face_corners};
 use crate::splat::{Moments, Splats};
 use crate::textures::{MatKind, Material};
 use anyhow::{Context, Result};
@@ -39,11 +39,7 @@ use std::path::{Path, PathBuf};
 pub const MAX_LEVEL: u32 = 8;
 /// Level 3 (lod3) tile = 128 blocks; coarse level L node = 128 << (L - 3) blocks.
 pub fn node_size(level: u32) -> i32 {
-    if level <= 3 {
-        128
-    } else {
-        128 << (level - 3)
-    }
+    if level <= 3 { 128 } else { 128 << (level - 3) }
 }
 pub fn cell_size(level: u32) -> i32 {
     1 << level
@@ -123,10 +119,10 @@ fn merge(subs: &[(VCell, u32, u32, u32)]) -> VCell {
     let water = fcols.count_ones() * 2 >= 4 && top_fluid >= top_solid;
     let volume = (solid + fluid) * 8 >= total * 3;
     let wall = proj_x.count_ones() * 2 >= 4 || proj_z.count_ones() * 2 >= 4;
-    if let Some(f) = fl {
-        if water || (volume && solid == 0) {
-            return VCell { vis, ..f };
-        }
+    if let Some(f) = fl
+        && (water || (volume && solid == 0))
+    {
+        return VCell { vis, ..f };
     }
     if !(volume || wall) || solid == 0 {
         return VCell { vis, ..AIR_VIS };
@@ -289,6 +285,12 @@ pub fn encode(level: u32, x: i32, z: i32, parts: &[(&BTreeMap<u32, MeshBuf>, [f3
     Some(Blob { level, x, z, data: lz4_flex::compress_prepend_size(&opaque), raw, qo, qt, ns, y0, y1 })
 }
 
+pub struct PipelineMeta<'a> {
+    pub mc_version: &'a str,
+    pub source_kind: &'a str,
+    pub pbr: bool,
+}
+
 struct Entry {
     level: u32,
     x: i32,
@@ -387,7 +389,7 @@ impl Writer {
     }
 
     /// Build and write the coarse levels, the texture atlas and the manifest.
-    pub fn finish(mut self, mats: &[Material], out: &Path, info: &str) -> Result<serde_json::Value> {
+    pub fn finish(mut self, mats: &[Material], out: &Path, info: &str, meta: &PipelineMeta<'_>) -> Result<serde_json::Value> {
         let t = std::time::Instant::now();
         let mut level_cols: HashMap<(i32, i32), Col> = std::mem::take(&mut self.cols);
         let mut level_mom: HashMap<(i32, i32, i32), Vec<Moments>> = std::mem::take(&mut self.smom);
@@ -456,10 +458,23 @@ impl Writer {
         self.write_file("coarse.bin".into(), blobs)?;
         let coarse_s = t.elapsed().as_secs_f64();
         let atlas_bytes = write_atlas(&self.dir.join("atlas.bin"), mats, out)?;
+        let has_pbr = meta.pbr && mats.iter().any(|m| m.normal_map.is_some() || m.orm_map.is_some());
+        let pbr_atlas_bytes = if has_pbr { Some(write_pbr_atlas(&self.dir.join("atlas_pbr.bin"), mats, out)?) } else { None };
 
-        // manifest
+        // manifest (v2: backwards-compatible with v1 readers; adds optional pbr_atlas + pipeline)
         let mut s = String::with_capacity(self.entries.len() * 64 + mats.len() * 48);
-        s.push_str(&format!("{{\n\"version\": 1,\n\"info\": {},\n\"max_level\": {MAX_LEVEL},\n\"y_origin\": {Y_ORIGIN},\n", serde_json::to_string(info)?));
+        s.push_str("{\n\"version\": 2,\n");
+        if pbr_atlas_bytes.is_some() {
+            s.push_str("\"pbr_atlas\": \"atlas_pbr.bin\",\n");
+        }
+        let pipeline = serde_json::json!({
+            "producer": "duerer",
+            "producer_version": env!("CARGO_PKG_VERSION"),
+            "mc_version": meta.mc_version,
+            "source_kind": meta.source_kind,
+        });
+        s.push_str(&format!("\"pipeline\": {pipeline},\n"));
+        s.push_str(&format!("\"info\": {},\n\"max_level\": {MAX_LEVEL},\n\"y_origin\": {Y_ORIGIN},\n", serde_json::to_string(info)?));
         s.push_str(&format!("\"files\": {},\n", serde_json::to_string(&self.files)?));
         s.push_str("\"materials\": [\n");
         for (i, m) in mats.iter().enumerate() {
@@ -500,6 +515,7 @@ impl Writer {
             "files": self.files.len(),
             "blob_bytes": self.bytes,
             "atlas_bytes": atlas_bytes,
+            "pbr_atlas_bytes": pbr_atlas_bytes,
             "quads_per_level": self.quads,
             "splats_per_level": self.splats,
             "coarse_levels": level_stats,
@@ -729,6 +745,110 @@ fn write_atlas(path: &Path, mats: &[Material], out: &Path) -> Result<u64> {
     Ok(total)
 }
 
+/// Optional LabPBR atlas (`atlas_pbr.bin`): exact same 24-byte DVAT header as `atlas.bin`,
+/// followed by `MIPS` mip levels with `pages * 2` RGBA8 pages each:
+/// - Layers `0..pages`: Normal + AO (R,G,B = OpenGL tangent normal, A = occlusion; neutral [128, 128, 255, 255])
+/// - Layers `pages..2*pages`: ORM (R = occlusion, G = roughness, B = metallic, A = 255; neutral [255, 230, 0, 255])
+pub fn write_pbr_atlas(path: &Path, mats: &[Material], out: &Path) -> Result<u64> {
+    let per_page = PER_ROW * PER_ROW;
+    let pages = (mats.len() as u32).div_ceil(per_page).max(1);
+    let layers = pages * 2;
+    let load = |rel: &str| -> Option<image::RgbaImage> {
+        let img = image::open(out.join(rel)).ok()?.to_rgba8();
+        Some(if img.dimensions() != (TILE, TILE) { image::imageops::resize(&img, TILE, TILE, image::imageops::FilterType::Nearest) } else { img })
+    };
+    let tiles: Vec<([u8; 1024], [u8; 1024])> = mats
+        .par_iter()
+        .map(|m| {
+            let n_img = m.normal_map.as_deref().and_then(load);
+            let o_img = m.orm_map.as_deref().and_then(load);
+            let mut nrm = [0u8; 1024];
+            let mut orm = [0u8; 1024];
+            for i in 0..256usize {
+                let x = (i as u32) % TILE;
+                let y = (i as u32) / TILE;
+                let np = n_img.as_ref().map(|im| im.get_pixel(x, y).0).unwrap_or([128, 128, 255, 255]);
+                let op = o_img.as_ref().map(|im| im.get_pixel(x, y).0).unwrap_or([255, 230, 0, 255]);
+                let b = i * 4;
+                // Layers 0..pages: Normal RGB + AO in Alpha
+                nrm[b..b + 4].copy_from_slice(&[np[0], np[1], np[2], op[0]]);
+                // Layers pages..2*pages: ORM (R=AO, G=roughness, B=metallic, A=255)
+                orm[b..b + 4].copy_from_slice(&[op[0], op[1], op[2], 255]);
+            }
+            (nrm, orm)
+        })
+        .collect();
+
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    f.write_all(b"DVAT")?;
+    for v in [TILE, PER_ROW, pages, MIPS, mats.len() as u32] {
+        f.write_all(&v.to_le_bytes())?;
+    }
+    let mut total = 24u64;
+    for mip in 0..MIPS {
+        let ts = TILE >> mip;
+        let ps = PAGE >> mip;
+        for layer in 0..layers {
+            let mut img = vec![0u8; (ps * ps * 4) as usize];
+            let (is_orm, page) = (layer >= pages, layer % pages);
+            for slot in 0..per_page {
+                let id = (page * per_page + slot) as usize;
+                if id >= tiles.len() {
+                    break;
+                }
+                let src = if is_orm { &tiles[id].1 } else { &tiles[id].0 };
+                let (ox, oy) = ((slot % PER_ROW) * ts, (slot / PER_ROW) * ts);
+                let k = 1 << mip;
+                for y in 0..ts {
+                    for x in 0..ts {
+                        let o = (((oy + y) * ps + ox + x) * 4) as usize;
+                        if k == 1 {
+                            let i = ((y * TILE + x) * 4) as usize;
+                            img[o..o + 4].copy_from_slice(&src[i..i + 4]);
+                        } else if is_orm {
+                            let mut acc = [0u32; 4];
+                            for sy in 0..k {
+                                for sx in 0..k {
+                                    let i = (((y * k + sy) * TILE + x * k + sx) * 4) as usize;
+                                    for c in 0..4 {
+                                        acc[c] += src[i + c] as u32;
+                                    }
+                                }
+                            }
+                            let n = k * k;
+                            for c in 0..4 {
+                                img[o + c] = (acc[c] / n) as u8;
+                            }
+                        } else {
+                            let (mut nx, mut ny, mut nz, mut ao) = (0.0f32, 0.0f32, 0.0f32, 0u32);
+                            for sy in 0..k {
+                                for sx in 0..k {
+                                    let i = (((y * k + sy) * TILE + x * k + sx) * 4) as usize;
+                                    nx += src[i] as f32 / 255.0 * 2.0 - 1.0;
+                                    ny += src[i + 1] as f32 / 255.0 * 2.0 - 1.0;
+                                    nz += src[i + 2] as f32 / 255.0 * 2.0 - 1.0;
+                                    ao += src[i + 3] as u32;
+                                }
+                            }
+                            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                            let (ux, uy, uz) = if len > 1e-6 { (nx / len, ny / len, nz / len) } else { (0.0, 0.0, 1.0) };
+                            let enc = |v: f32| ((v * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            img[o] = enc(ux);
+                            img[o + 1] = enc(uy);
+                            img[o + 2] = enc(uz);
+                            img[o + 3] = (ao / (k * k)) as u8;
+                        }
+                    }
+                }
+            }
+            f.write_all(&img)?;
+            total += img.len() as u64;
+        }
+    }
+    f.flush()?;
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -805,5 +925,88 @@ mod tests {
         assert!(b.qo <= 6 + 8, "{} quads", b.qo);
         let mats_used: std::collections::BTreeSet<u16> = raw.chunks(20).map(|v| u16::from_le_bytes([v[6], v[7]])).collect();
         assert!(mats_used.contains(&2) && mats_used.contains(&101) && !mats_used.contains(&201), "{mats_used:?}");
+    }
+
+    #[test]
+    fn pbr_atlas_and_manifest_v2() {
+        let dir = std::env::temp_dir().join(format!("duerer_vcache_pbr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("textures")).unwrap();
+        // Material 0: has normal and orm maps
+        let n_img = image::RgbaImage::from_pixel(16, 16, image::Rgba([200, 100, 250, 255]));
+        let o_img = image::RgbaImage::from_pixel(16, 16, image::Rgba([180, 64, 255, 255]));
+        n_img.save(dir.join("textures/iron_n.png")).unwrap();
+        o_img.save(dir.join("textures/iron_orm.png")).unwrap();
+        let mats = vec![
+            Material {
+                name: "iron".into(),
+                file: None,
+                kind: MatKind::Opaque,
+                color: [0.8; 3],
+                layers: vec![],
+                force: None,
+                emissive: None,
+                coverage: 1.0,
+                normal_map: Some("textures/iron_n.png".into()),
+                orm_map: Some("textures/iron_orm.png".into()),
+            },
+            Material {
+                name: "stone".into(),
+                file: None,
+                kind: MatKind::Opaque,
+                color: [0.5; 3],
+                layers: vec![],
+                force: None,
+                emissive: None,
+                coverage: 1.0,
+                normal_map: None,
+                orm_map: None,
+            },
+        ];
+        let mut w = Writer::new(&dir).unwrap();
+        w.add_chunk_cells(0, 0, 0, &[VCell { class: 1, opaque: true, vis: true, mats: [0, 0, 0], fluid_top: 0.0 }; 4]);
+        let stats = w.finish(&mats, &dir, "test", &PipelineMeta { mc_version: "26.3", source_kind: "world", pbr: true }).unwrap();
+        assert!(stats["pbr_atlas_bytes"].as_u64().is_some());
+
+        let cache_dir = dir.join("viewer_cache");
+        let bytes = std::fs::read(cache_dir.join("atlas_pbr.bin")).unwrap();
+        assert_eq!(&bytes[0..4], b"DVAT");
+        let hdr = |i: usize| u32::from_le_bytes(bytes[4 + i * 4..8 + i * 4].try_into().unwrap());
+        assert_eq!((hdr(0), hdr(1), hdr(2), hdr(3), hdr(4)), (16, 64, 1, 5, 2));
+        // Layer 0 (normal+AO), slot 0 (x=0, y=0): [200, 100, 250, 180]
+        assert_eq!(&bytes[24..28], &[200, 100, 250, 180]);
+        // Layer 0 (normal+AO), slot 1 (x=16, y=0): neutral [128, 128, 255, 255]
+        let s1 = 24 + 16 * 4;
+        assert_eq!(&bytes[s1..s1 + 4], &[128, 128, 255, 255]);
+        // Layer 1 (ORM), page offset = 1024 * 1024 * 4
+        let layer1 = 24 + 1024 * 1024 * 4;
+        // Slot 0: [180, 64, 255, 255]
+        assert_eq!(&bytes[layer1..layer1 + 4], &[180, 64, 255, 255]);
+        // Slot 1: neutral [255, 230, 0, 255]
+        assert_eq!(&bytes[layer1 + 16 * 4..layer1 + 16 * 4 + 4], &[255, 230, 0, 255]);
+
+        let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(cache_dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["version"], 2);
+        assert_eq!(manifest["pbr_atlas"], "atlas_pbr.bin");
+        assert_eq!(manifest["pipeline"]["producer"], "duerer");
+        assert_eq!(manifest["pipeline"]["producer_version"], "0.6.0");
+        assert_eq!(manifest["pipeline"]["mc_version"], "26.3");
+        assert_eq!(manifest["pipeline"]["source_kind"], "world");
+
+        // When pbr = false, atlas_pbr.bin is omitted
+        let dir2 = std::env::temp_dir().join(format!("duerer_vcache_nopbr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        let mut w2 = Writer::new(&dir2).unwrap();
+        w2.add_chunk_cells(0, 0, 0, &[VCell { class: 1, opaque: true, vis: true, mats: [0, 0, 0], fluid_top: 0.0 }; 4]);
+        w2.finish(&[mats[1].clone()], &dir2, "test", &PipelineMeta { mc_version: "26.3", source_kind: "litematic", pbr: false }).unwrap();
+        assert!(!dir2.join("viewer_cache/atlas_pbr.bin").exists());
+        let m2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir2.join("viewer_cache/manifest.json")).unwrap()).unwrap();
+        assert_eq!(m2["version"], 2);
+        assert!(m2.get("pbr_atlas").is_none());
+        assert_eq!(m2["pipeline"]["source_kind"], "litematic");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

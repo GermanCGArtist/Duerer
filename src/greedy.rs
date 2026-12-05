@@ -182,7 +182,7 @@ fn emit(buf: &mut MeshBuf, mi: &MergeInfo, ck: i32, a: i32, b: i32, w: i32, h: i
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{face_corners, Dir};
+    use crate::model::{Dir, face_corners};
 
     /// A full-cube face with MC default UVs and a UV rotation, like model.rs bakes it.
     fn face(d: Dir, rot: i32) -> ([[f32; 3]; 4], [[f32; 2]; 4]) {
@@ -294,7 +294,7 @@ mod tests {
         assert!(merge_info(&pos, &st, Dir::Up.vec()).is_none());
         // tilted normal (cross plant)
         let (pos, st) = face(Dir::Up, 0);
-        assert!(merge_info(&pos, &st, [0.7071, 0.7071, 0.0]).is_none());
+        assert!(merge_info(&pos, &st, [std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2, 0.0]).is_none());
         // inset plane (e.g. water top at 14/16) is fine
         let mut p2 = pos;
         for p in &mut p2 {

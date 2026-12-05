@@ -154,6 +154,76 @@ pub fn is_glow_texture(tex: &str) -> bool {
     name.ends_with("_on") || name.contains("_on_") || name.contains("_lit") || name.contains("_fire") || name.starts_with("fire") || name.contains("jack_o_lantern")
 }
 
+/// Optional `UsdLuxSphereLight` candidate for small/point light-emitting blocks (`--usd-lights`).
+#[derive(Clone, Copy, Debug)]
+pub struct UsdPointLight {
+    pub pos: [f32; 3],
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub radius: f32,
+}
+
+/// Returns a `UsdPointLight` if `s` is a small/discrete light-emitting block suitable for
+/// authoring a `UsdLuxSphereLight` prim (torches, lanterns, candles, sea lanterns, glowstone, froglights).
+pub fn usd_point_light(s: &BlockState, wx: i32, wy: i32, wz: i32) -> Option<UsdPointLight> {
+    let lv = light_level(s);
+    if lv == 0 {
+        return None;
+    }
+    let n = s.short_name();
+    let (oy, color, radius) = match n {
+        "torch" | "wall_torch" | "copper_torch" | "copper_wall_torch" => (0.65, [1.0, 0.78, 0.45], 0.12),
+        "soul_torch" | "soul_wall_torch" => (0.65, [0.35, 0.85, 1.0], 0.12),
+        "redstone_torch" | "redstone_wall_torch" => (0.65, [1.0, 0.2, 0.1], 0.10),
+        "lantern" => (0.35, [1.0, 0.76, 0.42], 0.20),
+        "soul_lantern" => (0.35, [0.35, 0.85, 1.0], 0.20),
+        "sea_lantern" => (0.5, [0.72, 0.94, 1.0], 0.50),
+        "glowstone" => (0.5, [1.0, 0.85, 0.52], 0.50),
+        "ochre_froglight" => (0.5, [1.0, 0.86, 0.55], 0.50),
+        "verdant_froglight" => (0.5, [0.65, 1.0, 0.65], 0.50),
+        "pearlescent_froglight" => (0.5, [0.95, 0.78, 1.0], 0.50),
+        "shroomlight" => (0.5, [1.0, 0.72, 0.35], 0.50),
+        "end_rod" => (0.5, [0.95, 0.92, 1.0], 0.15),
+        _ if n == "candle" || n.ends_with("_candle") => (0.45, [1.0, 0.78, 0.44], 0.10),
+        _ => return None,
+    };
+    let intensity = 0.6 * (lv as f32 / 15.0);
+    Some(UsdPointLight { pos: [wx as f32 + 0.5, wy as f32 + oy, wz as f32 + 0.5], color, intensity, radius })
+}
+
+/// Merge nearby point lights and cap total count to keep USD stages fast in Hydra/Blender.
+pub fn merge_and_cap_lights(mut lights: Vec<UsdPointLight>, max_lights: usize) -> Vec<UsdPointLight> {
+    if lights.len() <= max_lights || max_lights == 0 {
+        lights.truncate(max_lights);
+        return lights;
+    }
+    let mut cell = 2i32;
+    while lights.len() > max_lights && cell <= 32 {
+        let mut bins: std::collections::BTreeMap<(i32, i32, i32), (f32, [f32; 3], [f32; 3], f32)> = std::collections::BTreeMap::new();
+        for l in &lights {
+            let key = ((l.pos[0].floor() as i32).div_euclid(cell), (l.pos[1].floor() as i32).div_euclid(cell), (l.pos[2].floor() as i32).div_euclid(cell));
+            let e = bins.entry(key).or_insert((0.0, [0.0; 3], [0.0; 3], 0.0));
+            let w = l.intensity.max(1e-4);
+            e.0 += w;
+            for i in 0..3 {
+                e.1[i] += l.pos[i] * w;
+                e.2[i] += l.color[i] * w;
+            }
+            e.3 = e.3.max(l.radius);
+        }
+        lights = bins
+            .into_values()
+            .map(|(w, p, c, r)| UsdPointLight { pos: [p[0] / w, p[1] / w, p[2] / w], color: [c[0] / w, c[1] / w, c[2] / w], intensity: (w * 0.85).min(4.0), radius: r })
+            .collect();
+        cell *= 2;
+    }
+    if lights.len() > max_lights {
+        lights.sort_by(|a, b| b.intensity.total_cmp(&a.intensity));
+        lights.truncate(max_lights);
+    }
+    lights
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

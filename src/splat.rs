@@ -7,8 +7,8 @@
 //! (`ParticleField3DGaussianSplat`) built from the *full-detail* quads of the detail blocks:
 //!
 //! * every visible detail quad is a rectangle (area A, centre c, edges u, v, normal n);
-//! * quads are grouped per cell of the level (2/4/8 blocks); at 2-block cells also per facing
-//!   direction (keeps front/back faces of thin walls apart), coarser levels merge all directions;
+//! * quads are grouped per cell of the level (2/4/8 blocks), merging all facing directions
+//!   at every LOD level (1..3) to keep splat counts compact;
 //! * one Gaussian per group by area-weighted moment matching: mean = Σ A c / Σ A,
 //!   covariance = Σ A (c cᵀ + (u uᵀ + v vᵀ) / 12) / Σ A − mean meanᵀ; its eigen decomposition gives the
 //!   rotation and the scales (standard deviations; the thin axis is clamped);
@@ -152,6 +152,8 @@ fn quat_from_cols(c: [[f64; 3]; 3]) -> [f32; 4] {
 struct Acc {
     a: f64,
     ac: f64,
+    op_ac: f64,
+    trans_ac: f64,
     m1: [f64; 3],
     m2: [[f64; 3]; 3],
     col: [f64; 3],
@@ -159,10 +161,21 @@ struct Acc {
     dir: [f64; 6],
 }
 
+/// Per-material-kind opacity calibration for Gaussian splats so translucent glass/panes do not
+/// read milky while solid/cutout canopy coverage is preserved.
+fn kind_opacity_scale(kind: MatKind) -> f64 {
+    match kind {
+        MatKind::Translucent => 0.30,
+        MatKind::Water => 0.35,
+        MatKind::Opaque | MatKind::Cutout | MatKind::Glow | MatKind::Lava => 1.0,
+    }
+}
+
 /// Gaussians for the detail quads of one chunk at cell size `cell` (blocks).
 pub fn build(quads: &[DetailQuad], mats: &[Material], cell: f32, sun: [f32; 3]) -> Splats {
     let mut groups: HashMap<[i32; 5], Acc> = HashMap::new();
-    let per_dir = cell <= 2.0;
+    // Merge all facing directions at levels 1..3 (cell >= 2.0) to cut level-1 splat count ~3x.
+    let per_dir = cell < 2.0;
     for q in quads {
         let p: [[f64; 3]; 4] = q.pos.map(|v| v.map(|x| x as f64));
         let u = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
@@ -187,9 +200,14 @@ pub fn build(quads: &[DetailQuad], mats: &[Material], cell: f32, sun: [f32; 3]) 
         ];
         let m = &mats[q.mat as usize];
         let cov = m.coverage.clamp(0.0, 1.0) as f64;
+        let kscale = kind_opacity_scale(m.kind);
         let g = groups.entry(key).or_default();
         g.a += a;
         g.ac += a * cov;
+        g.op_ac += a * cov * kscale;
+        if m.kind == MatKind::Translucent {
+            g.trans_ac += a * cov;
+        }
         for i in 0..3 {
             g.m1[i] += a * c[i];
             g.col[i] += a * cov * m.color[i] as f64;
@@ -235,7 +253,9 @@ pub fn build(quads: &[DetailQuad], mats: &[Material], cell: f32, sun: [f32; 3]) 
         // 1.2x in their two largest axes; the opacity below keeps the integrated coverage.
         let k = if s2 < 0.35 * s1 { GROW_FLAT } else { GROW_VOLUME };
         let (s0, s1) = (s0 * k, s1 * k);
-        let opacity = (g.ac / (2.0 * std::f64::consts::PI * s0 * s1)).clamp(0.02, 0.99);
+        let trans_frac = (g.trans_ac / g.ac).clamp(0.0, 1.0);
+        let max_op = 0.99 - 0.44 * trans_frac;
+        let opacity = (g.op_ac / (2.0 * std::f64::consts::PI * s0 * s1)).clamp(0.02, max_op);
         let lit = AMBIENT as f64 + DIFFUSE as f64 * (g.lit / g.a);
         let color = g.col.map(|x| ((x / g.ac) * lit).clamp(0.0, 1.0) as f32);
         out.albedo.push(g.col.map(|x| (x / g.ac).clamp(0.0, 1.0) as f32));
@@ -521,5 +541,33 @@ mod tests {
     fn sun_points_up() {
         let s = sun_dir();
         assert!(s[1] > 0.5 && ((s[0] * s[0] + s[1] * s[1] + s[2] * s[2]) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn level1_merges_all_directions() {
+        use crate::model::{Dir, face_corners};
+        let quads: Vec<DetailQuad> = Dir::ALL.into_iter().map(|d| DetailQuad { pos: face_corners(d, [0.0; 3], [1.0; 3]), mat: 0 }).collect();
+        let s = build(&quads, &[mat(0.75)], 2.0, [0.0, 1.0, 0.0]);
+        assert_eq!(s.len(), 1, "level 1 merges all 6 facing directions in a 2x2x2 cell");
+    }
+
+    #[test]
+    fn translucent_opacity_calibration_avoids_milky_glass() {
+        use crate::model::{Dir, face_corners};
+        let mut glass = mat(0.6);
+        glass.kind = MatKind::Translucent;
+        let cutout = mat(0.6);
+
+        let q_single = vec![DetailQuad { pos: face_corners(Dir::South, [0.0; 3], [1.0; 3]), mat: 0 }];
+        let op_cutout = build(&q_single, std::slice::from_ref(&cutout), 2.0, [0.0, 1.0, 0.0]).opacity[0];
+        let op_glass = build(&q_single, &[glass.clone()], 2.0, [0.0, 1.0, 0.0]).opacity[0];
+        assert!(op_glass < op_cutout * 0.4, "translucent splat opacity {op_glass} vs cutout {op_cutout}");
+
+        // Even a full 6-sided stained glass cube stays non-milky (capped <= 0.55)
+        let cube: Vec<DetailQuad> = Dir::ALL.into_iter().map(|d| DetailQuad { pos: face_corners(d, [0.0; 3], [1.0; 3]), mat: 0 }).collect();
+        let op_cube = build(&cube, &[glass], 2.0, [0.0, 1.0, 0.0]).opacity[0];
+        assert!(op_cube <= 0.55 + 1e-5, "6-face translucent cube opacity must not saturate to milky: {op_cube}");
+        let op_canopy = build(&cube, &[cutout], 2.0, [0.0, 1.0, 0.0]).opacity[0];
+        assert!(op_canopy > 0.9, "cutout canopy coverage preserved: {op_canopy}");
     }
 }

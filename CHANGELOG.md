@@ -1,5 +1,36 @@
 # Dürer changelog
 
+## v0.6.0 (2026-12-05)
+
+* **Cross-platform & Rust Edition 2024:** compiles natively on Windows, macOS, and Linux (`Cargo.toml`
+  + `viewer/Cargo.toml` bumped to `0.6.0`, edition `2024`; Windows `peak_rss_bytes()` via `GetProcessMemoryInfo`,
+  cross-platform `read_exact_at` in `viewer/src/cache.rs`, static CRT `+crt-static` on Windows).
+* **Library crate (`src/lib.rs`) & JSON CLI:** exposes all 22 `duerer` modules as a library; adds `--json`
+  machine-readable output on `duerer info` and `duerer export`.
+* **Launcher discovery (`src/world.rs`):** auto-detects client jars across ModsUndBots, Official Minecraft,
+  Modrinth, and PrismLauncher with fallback to `26.3`, `26.1.2`, `26.1.1`, `1.21.8`, `1.21.4`.
+* **Incremental exports (`--incremental`, `src/incremental.rs`):** caches per-chunk `(LastUpdate, InhabitedTime, data_hash)`
+  and options fingerprint in `duerer_incremental.json` to skip unchanged chunks and clean LOD tiles.
+* **Direct `.litematic` export & MC 26.3+ audit (`src/litematic.rs`):** parses Litematica `.litematic` schematics
+  (including negative `Size` axes, spanning bit-packed `BlockStates`, `TileEntities`) via `duerer export` /
+  `duerer export-litematic` through the full USD, MaterialX, LOD, splat, and viewer-cache pipeline.
+* **MaterialX, `UsdLux` lights & pipeline metadata (`src/usd.rs`):** emits `materials_mtlx.usda` + `world_mtlx.usda`
+  (`--no-materialx` to skip), optional `--usd-lights` `UsdLuxSphereLight` prims in `lights.usda`, and structured
+  `customLayerData` (`duererVersion`, `mcVersion`, `dataVersion`, `dimension`, `sourceKind`, `stageCompatible`).
+* **Splat LOD optimization (`src/splat.rs`):** merges all facing directions at level 1 (~3× fewer level-1 splats)
+  and calibrates translucent glass/pane opacity to reduce milky appearance.
+* **Block-model & block-entity fidelity:** implements `uvlock: true` UV counter-rotation, deterministic
+  position-seeded weighted random variants, and geometry/text for hanging signs (ceiling/wall + chains),
+  decorated pots, bells, conduits, and lectern/enchanting books.
+* **Viewer `wgpu 24` + `egui 0.31` + LabPBR (`viewer/`):** upgraded to `wgpu 24`, added toggleable `egui` HUD &
+  Inspector (`F1` / `Tab`), wired `<cache>/atlas_pbr.bin` (24-byte `DVAT` header, `manifest.json` v2) into deferred
+  normal-mapped + Cook-Torrance GGX shading (`F8` / `--no-pbr`), and added `--version`.
+* **Cross-platform tooling, CI & dependency packaging:** added `tools/run_test.py`, `tools/usdview_lod.py`,
+  `tools/requirements.txt`, cross-platform Blender 5.x detection in `tools/blender_render.py`,
+  `scripts/package_release.py` (bundles binaries, runtime deps, tools, `ThirdParty/THIRD_PARTY_LICENSES.txt`,
+  `manifest.json`, and `--verify`), plus `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
+* **Tests:** 76 workspace tests passing (`74` in `duerer`, `2` in `viewer`).
+
 ## v0.5.1 (2026-11-07)
 
 * Merge of v0.5.0 (resource-pack PBR) and v0.4.3 (Gaussian splats in the real-time viewer): all features work

@@ -13,9 +13,9 @@
 //! TODO(lod-points): a point LOD (one point per surface column) for very distant chunks.
 
 use crate::biome::TintKind;
-use crate::greedy::{merge_info, Greedy};
+use crate::greedy::{Greedy, merge_info};
 use crate::mesh::{Cell, Clip, MeshBuf, Tile, TintCtx};
-use crate::model::{default_uv, face_corners, Baked, Dir, Fluid};
+use crate::model::{Baked, Dir, Fluid, default_uv, face_corners};
 use crate::registry::AIR;
 use crate::textures::{MatKind, Materials};
 use std::collections::BTreeMap;
@@ -586,6 +586,7 @@ mod tests {
             join_same: true,
             tint_tpls: vec![],
             fluid_tint: None,
+            variant_quads: vec![],
         }
     }
     fn air() -> Baked {

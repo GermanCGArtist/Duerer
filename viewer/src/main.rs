@@ -3,13 +3,13 @@
 //! usage: viewer <cache dir> [--px 4] [--mem-mb 8192] [--upload-mb 64] [--threads 6]
 //!               [--size 1600x900] [--vsync off] [--bench low|high|turn|horizon|all [--bench-out f.json] [--bench-center x,z]]
 //!               [--pos x,y,z] [--look yaw,pitch] [--screenshot out.png [--after 5]] [--lod-tint]
-//!               [--fade 0.35] [--exposure 0.72] [--no-fx] [--sun elevation,azimuth]
+//!               [--fade 0.35] [--exposure 0.72] [--no-fx] [--no-pbr] [--sun elevation,azimuth] [--version]
 //!
 //! Controls (Minecraft creative flight): click into the window to capture the mouse, mouse look,
 //! WASD move horizontally, Space up, Shift down, Ctrl or double-tap W sprint, mouse wheel fly speed,
 //! F1 hide HUD, F2 screenshot (<cache>/screenshots/), F3 tint by LOD level, F4 shadows, F6 SSAO,
-//! F7 bloom, [ / ] sun lower / higher, Shift+[ / ] sun around, Esc release mouse
-//! (Esc again or Cmd+Q quit), V toggle vsync, P print camera.
+//! F7 bloom, F8 LabPBR, Tab toggle Inspector, [ / ] sun lower / higher, Shift+[ / ] sun around,
+//! Esc release mouse + open Inspector (Esc again or Cmd+Q quit), V toggle vsync, P print camera.
 // House style for dense geometry / GPU code: index loops over parallel arrays, wide helper
 // signatures and tuple types are deliberate; clippy's alternatives are not clearer here.
 #![allow(
@@ -23,14 +23,16 @@
 
 mod cache;
 mod render;
+mod ui;
 
 use anyhow::{Context, Result};
-use cache::{cell_size, quant_scale, Cache, Loader};
+use cache::{Cache, Loader, cell_size, quant_scale};
 use render::{Globals, Gpu, OVert, Push};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
+use ui::{Ui, UiModel};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -83,6 +85,7 @@ struct Args {
     exposure: f32,
     fx: bool,
     fx_list: Option<String>,
+    pbr: bool,
     sun: (f32, f32),
 }
 
@@ -108,6 +111,7 @@ fn parse_args() -> Result<Args> {
         exposure: 0.72,
         fx: true,
         fx_list: None,
+        pbr: true,
         sun: (48.0, 35.0),
     };
     let mut it = std::env::args().skip(1);
@@ -116,6 +120,10 @@ fn parse_args() -> Result<Args> {
     while let Some(s) = it.next() {
         let mut val = || it.next().with_context(|| format!("{s} needs a value"));
         match s.as_str() {
+            "--version" | "-V" => {
+                println!("viewer {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "--px" => a.px = val()?.parse()?,
             "--mem-mb" => a.mem_mb = val()?.parse()?,
             "--upload-mb" => a.upload_mb = val()?.parse()?,
@@ -144,6 +152,7 @@ fn parse_args() -> Result<Args> {
             "--exposure" => a.exposure = val()?.parse()?,
             "--no-fx" => a.fx = false,
             "--fx" => a.fx_list = Some(val()?),
+            "--no-pbr" => a.pbr = false,
             "--sun" => {
                 let v = floats(&val()?)?;
                 a.sun = (v[0], v[1]);
@@ -153,7 +162,7 @@ fn parse_args() -> Result<Args> {
                 a.bench_center = Some((v[0], v[1]));
             }
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(10).map(|l| l.trim_start_matches("//!").trim_start_matches(' ')).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(12).map(|l| l.trim_start_matches("//!").trim_start_matches(' ')).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             _ if !s.starts_with("--") && dir.is_none() => dir = Some(PathBuf::from(&s)),
@@ -381,6 +390,8 @@ struct State {
     sprint: bool,
     last_w: Option<Instant>,
     hud: bool,
+    inspector: bool,
+    ui: Ui,
     shot_req: bool,
     fov_now: f32,
     /// LOD cross-fade per node: visibility 0..1, direction, last frame it was drawn
@@ -400,6 +411,8 @@ struct State {
     shadow_dirty: [bool; render::CASCADES],
     fx_ao: bool,
     fx_bloom: bool,
+    fx_pbr: bool,
+    fx_splats: bool,
     /// sun elevation / azimuth in degrees
     sun: (f32, f32),
     debug: bool,
@@ -426,6 +439,7 @@ impl State {
             cache.info
         );
         let gpu = Gpu::new(window, &cache, &args)?;
+        let ui = Ui::new(&gpu.window, &gpu.device, gpu.config.format);
         let n = cache.nodes.len();
         let (lo, hi) = cache.extent;
         let center = [(lo[0] + hi[0]) / 2.0, 160.0, (lo[2] + hi[2]) / 2.0];
@@ -453,6 +467,8 @@ impl State {
             sprint: false,
             last_w: None,
             hud: true,
+            inspector: false,
+            ui,
             shot_req: false,
             fov_now: args.fov,
             fade: vec![0.0; n],
@@ -467,6 +483,8 @@ impl State {
             fx_shadows: args.fx && args.fx_list.as_ref().is_none_or(|l| l.contains("shadows")),
             fx_ao: args.fx && args.fx_list.as_ref().is_none_or(|l| l.contains("ao")),
             fx_bloom: args.fx && args.fx_list.as_ref().is_none_or(|l| l.contains("bloom")),
+            fx_pbr: args.pbr,
+            fx_splats: std::env::var("DV_NO_SPLATS").is_err(),
             sun: args.sun,
             debug: args.lod_tint,
             history: VecDeque::new(),
@@ -918,10 +936,10 @@ impl State {
             self.shadow_dirty = dirty;
             // far cascades: one every 2nd frame at most (they are large; a slightly older map
             // stays correct, uncovered edges fall back to the next cascade)
-            if let Some((d, i)) = far {
-                if self.frame.is_multiple_of(2) || d >= 1.0 {
-                    due.push(i);
-                }
+            if let Some((d, i)) = far
+                && (self.frame.is_multiple_of(2) || d >= 1.0)
+            {
+                due.push(i);
             }
             // first frames / sun change: everything
             for i in 0..casc.len() {
@@ -1005,12 +1023,12 @@ impl State {
             sun: [sun[0], sun[1], sun[2], 0.55],
             sun_color: [1.0, 0.93, 0.82, 2.2],
             cam: [wrap(cam[0]), cam[1], wrap(cam[2]), self.started.elapsed().as_secs_f32()],
-            params: [g.pages as f32, if self.debug { 1.0 } else { 0.0 }, 0.0, 3.0],
+            params: [g.pages as f32, if self.debug { 1.0 } else { 0.0 }, if self.fx_pbr { 1.0 } else { 0.0 }, 3.0],
             cascades: far,
             cascade_r: rad,
             misc: [render::SHADOW_SIZE as f32, self.args.exposure, if self.fx_bloom { 0.05 } else { 0.0 }, if self.fx_ao { 1.0 } else { 0.0 }],
             screen: [sw, sh, 1.0 / sw, 1.0 / sh],
-            fog: [1.0 / 7000.0, 1.0, 0.0, 0.0],
+            fog: [1.0 / 7000.0, 1.0, g.pbr_pages as f32, 0.0],
         };
         let tslot = self.gpu.timer.take();
         let g = &self.gpu;
@@ -1088,6 +1106,7 @@ impl State {
                     Some(wgpu::RenderPassColorAttachment { view: &g.t.albedo, resolve_target: None, ops: clear0 }),
                     Some(wgpu::RenderPassColorAttachment { view: &g.t.normal, resolve_target: None, ops: clear0 }),
                     Some(wgpu::RenderPassColorAttachment { view: &g.t.emis, resolve_target: None, ops: clear0 }),
+                    Some(wgpu::RenderPassColorAttachment { view: &g.t.orm, resolve_target: None, ops: clear0 }),
                 ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &g.t.depth,
@@ -1164,8 +1183,7 @@ impl State {
                     self.stats.quads += n.qt as u64;
                 }
                 rp.set_pipeline(&g.splat);
-                let no_splats = std::env::var("DV_NO_SPLATS").is_ok();
-                for &(_, id, fade) in draws.iter().filter(|_| !no_splats) {
+                for &(_, id, fade) in draws.iter().filter(|_| self.fx_splats) {
                     let n = &self.cache.nodes[id as usize];
                     let Some(r) = &self.resident[id as usize] else { continue };
                     if n.ns == 0 {
@@ -1241,6 +1259,54 @@ impl State {
             rp.set_vertex_buffer(0, g.overlay_buf.slice(..));
             rp.draw(0..v.len() as u32, 0..1);
         }
+        self.stats.pending = (self.ready.len() + self.loader.in_flight()) as u32;
+        self.stats.resident_mb = self.resident_bytes as f32 / 1048576.0;
+        let (p50_ms, p99_ms, fps_mean) = {
+            let mut h: Vec<f32> = self.history.iter().copied().collect();
+            h.sort_by(|a, b| a.total_cmp(b));
+            let p = |q: f32| if h.is_empty() { 0.0 } else { h[((h.len() - 1) as f32 * q) as usize] };
+            let mean = if self.history.is_empty() { 0.0 } else { self.history.iter().sum::<f32>() / self.history.len() as f32 };
+            (p(0.5), p(0.99), if mean > 0.0 { 1000.0 / mean } else { 0.0 })
+        };
+        let mut ui_actions = ui::UiActions::default();
+        if self.hud && self.args.screenshot.is_none() && self.bench.is_none() {
+            let mut model = UiModel {
+                fps: fps_mean,
+                dt_ms: self.stats.dt_ms,
+                p50_ms,
+                p99_ms,
+                gpu_ms: self.stats.gpu_ms,
+                draws: self.stats.draws,
+                triangles: self.stats.quads * 2,
+                splats: self.stats.splats,
+                resident_mb: self.stats.resident_mb,
+                mem_budget_mb: self.args.mem_mb,
+                pending: self.stats.pending,
+                sun_elev: &mut self.sun.0,
+                sun_azim: &mut self.sun.1,
+                exposure: &mut self.args.exposure,
+                px_threshold: &mut self.args.px,
+                fade_duration: &mut self.args.fade,
+                fx_shadows: &mut self.fx_shadows,
+                fx_ao: &mut self.fx_ao,
+                fx_bloom: &mut self.fx_bloom,
+                fx_pbr: &mut self.fx_pbr,
+                fx_splats: &mut self.fx_splats,
+                lod_tint: &mut self.debug,
+                vsync: &mut self.args.vsync,
+                inspector_open: &mut self.inspector,
+                cam_pos: self.cam.pos,
+                cam_yaw_deg: self.cam.yaw.to_degrees(),
+                cam_pitch_deg: self.cam.pitch.to_degrees(),
+                cam_speed: self.cam.speed,
+                has_pbr_atlas: self.gpu.has_pbr,
+                cache: &self.cache,
+            };
+            let (prep, acts) = self.ui.prepare(&self.gpu.window, self.gpu.config.width, self.gpu.config.height, &mut model);
+            ui_actions = acts;
+            self.ui.upload_and_render(&self.gpu.device, &self.gpu.queue, &mut enc, &view, prep);
+        }
+        let g = &self.gpu;
         // screenshot
         let auto_shot = self.args.screenshot.clone().filter(|_| !self.shot_done && self.started.elapsed().as_secs_f32() >= self.args.after && g.copy_src);
         let manual = auto_shot.is_none() && self.shot_req && g.copy_src;
@@ -1263,8 +1329,8 @@ impl State {
                 mapped_at_creation: false,
             });
             enc.copy_texture_to_buffer(
-                frame.texture.as_image_copy(),
-                wgpu::ImageCopyBuffer { buffer: &buf, layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) } },
+                wgpu::TexelCopyTextureInfo { texture: &frame.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) } },
                 wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             );
             (buf, w, h, bpr)
@@ -1283,6 +1349,14 @@ impl State {
         }
         self.stats.cpu_ms = t_cpu.elapsed().as_secs_f32() * 1e3 - self.stats.acquire_ms;
         frame.present();
+        if ui_actions.vsync_changed {
+            self.gpu.config.present_mode = if self.args.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
+            self.gpu.surface.configure(&self.gpu.device, &self.gpu.config);
+        }
+        if ui_actions.resume_flight {
+            self.set_grab(true);
+        }
+        let g = &self.gpu;
         if let (Some(path), Some((buf, w, h, bpr))) = (shot, readback) {
             let slice = buf.slice(..);
             slice.map_async(wgpu::MapMode::Read, |_| {});
@@ -1307,18 +1381,13 @@ impl State {
             }
         }
 
-        self.stats.pending = (self.ready.len() + self.loader.in_flight()) as u32;
-        self.stats.resident_mb = self.resident_bytes as f32 / 1048576.0;
         if self.title_at.elapsed().as_secs_f32() > 0.5 {
             self.title_at = Instant::now();
-            let mut h: Vec<f32> = self.history.iter().copied().collect();
-            h.sort_by(|a, b| a.total_cmp(b));
-            let p = |q: f32| h[((h.len() - 1) as f32 * q) as usize];
             g.window.set_title(&format!(
                 "Dürer viewer | {:.1} ms (p50 {:.1}, p99 {:.1}), GPU {:.1} ms | {} draws, {:.1} M tris, {:.2} M splats, shadows {} draws {:.1} M tris, {} fading | {:.0} MB resident, {} pending | ({:.0}, {:.0}, {:.0}) speed {:.0}{}{}",
                 self.stats.dt_ms,
-                p(0.5),
-                p(0.99),
+                p50_ms,
+                p99_ms,
                 self.stats.gpu_ms,
                 self.stats.draws,
                 self.stats.quads as f64 * 2.0 / 1e6,
@@ -1333,7 +1402,7 @@ impl State {
                 self.cam.pos[2],
                 self.cam.speed,
                 if self.debug { " | LOD tint" } else { "" },
-                format_args!(" | fx{}{}{}", if self.fx_shadows { " shadows" } else { "" }, if self.fx_ao { " ao" } else { "" }, if self.fx_bloom { " bloom" } else { "" })
+                format_args!(" | fx{}{}{}{}", if self.fx_shadows { " shadows" } else { "" }, if self.fx_ao { " ao" } else { "" }, if self.fx_bloom { " bloom" } else { "" }, if self.fx_pbr { " pbr" } else { "" })
             ));
         }
         Ok(())
@@ -1465,6 +1534,12 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(s) = self.state.as_mut() else { return };
+        if s.hud && !s.grabbed && s.args.screenshot.is_none() && s.bench.is_none() {
+            let resp = s.ui.on_window_event(&s.gpu.window, &event);
+            if resp.consumed {
+                return;
+            }
+        }
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(sz) => s.gpu.resize(sz.width, sz.height),
@@ -1479,21 +1554,40 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(k) = event.physical_key {
                     if event.state == ElementState::Pressed {
+                        let ui_kbd = s.hud && s.inspector && s.ui.wants_keyboard();
                         if !s.keys.contains(&k) {
                             match k {
                                 KeyCode::Escape => {
                                     if s.grabbed {
-                                        s.set_grab(false)
+                                        s.set_grab(false);
+                                        s.inspector = true;
+                                        s.hud = true;
                                     } else {
-                                        el.exit()
+                                        el.exit();
                                     }
                                 }
-                                KeyCode::F1 => s.hud = !s.hud,
+                                KeyCode::Tab => {
+                                    s.inspector = !s.inspector;
+                                    if s.inspector {
+                                        s.hud = true;
+                                        s.set_grab(false);
+                                    } else {
+                                        s.set_grab(true);
+                                    }
+                                }
+                                KeyCode::F1 => {
+                                    s.hud = !s.hud;
+                                    if !s.hud {
+                                        s.inspector = false;
+                                    }
+                                }
+                                _ if ui_kbd => {}
                                 KeyCode::F2 => s.shot_req = true,
                                 KeyCode::F3 => s.debug = !s.debug,
                                 KeyCode::F4 => s.fx_shadows = !s.fx_shadows,
                                 KeyCode::F6 => s.fx_ao = !s.fx_ao,
                                 KeyCode::F7 => s.fx_bloom = !s.fx_bloom,
+                                KeyCode::F8 => s.fx_pbr = !s.fx_pbr,
                                 KeyCode::BracketLeft | KeyCode::BracketRight => {
                                     let d = if k == KeyCode::BracketLeft { -5.0 } else { 5.0 };
                                     if s.keys.contains(&KeyCode::ShiftLeft) || s.keys.contains(&KeyCode::ShiftRight) {
@@ -1527,15 +1621,22 @@ impl ApplicationHandler for App {
                                 _ => {}
                             }
                         }
-                        s.keys.insert(k);
+                        if !ui_kbd {
+                            s.keys.insert(k);
+                        }
                     } else {
                         s.keys.remove(&k);
                     }
                 }
             }
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } if !s.grabbed && s.bench.is_none() => s.set_grab(true),
-            WindowEvent::MouseInput { state, button: MouseButton::Right, .. } => s.looking = state == ElementState::Pressed,
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. }
+                if !s.grabbed && s.bench.is_none() && !(s.hud && s.inspector && s.ui.wants_pointer()) =>
+            {
+                s.inspector = false;
+                s.set_grab(true);
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Right, .. } if !(s.hud && s.inspector && s.ui.wants_pointer()) => s.looking = state == ElementState::Pressed,
+            WindowEvent::MouseWheel { delta, .. } if !(s.hud && s.inspector && s.ui.wants_pointer()) => {
                 let d = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
@@ -1553,11 +1654,13 @@ impl ApplicationHandler for App {
 
     fn device_event(&mut self, _el: &ActiveEventLoop, _id: winit::event::DeviceId, event: DeviceEvent) {
         let Some(s) = self.state.as_mut() else { return };
-        if let DeviceEvent::MouseMotion { delta } = event {
-            if (s.looking || s.grabbed) && s.bench.is_none() && s.args.screenshot.is_none() {
-                s.cam.yaw += delta.0 as f32 * 0.003;
-                s.cam.pitch = (s.cam.pitch - delta.1 as f32 * 0.003).clamp(-1.55, 1.55);
-            }
+        if let DeviceEvent::MouseMotion { delta } = event
+            && (s.looking || s.grabbed)
+            && s.bench.is_none()
+            && s.args.screenshot.is_none()
+        {
+            s.cam.yaw += delta.0 as f32 * 0.003;
+            s.cam.pitch = (s.cam.pitch - delta.1 as f32 * 0.003).clamp(-1.55, 1.55);
         }
     }
 

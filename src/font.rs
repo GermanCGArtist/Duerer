@@ -5,7 +5,7 @@
 //! TODO(unifont): characters only covered by the `unihex` provider (CJK etc.) are skipped
 //!   and counted as missing.
 
-use crate::assets::{split_id, Assets};
+use crate::assets::{Assets, split_id};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -117,6 +117,11 @@ impl Font {
     #[cfg(test)] // test helper
     pub fn len(&self) -> usize {
         self.glyphs.len()
+    }
+
+    #[cfg(test)] // test helper
+    pub fn is_empty(&self) -> bool {
+        self.glyphs.is_empty()
     }
 }
 

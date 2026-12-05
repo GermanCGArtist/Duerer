@@ -1,9 +1,9 @@
-# Dürer v0.5.1
+# Dürer v0.6.0
 
-Fast, multithreaded CLI that exports Minecraft Java worlds (1.18+, tested with 26.1.2 /
-DataVersion 4790) to OpenUSD (binary USDC chunk layers, USDA top-level layers) for Blender (Cycles).
-Since v0.2.0 it also writes a GPU-ready cache for **`viewer`**, a real-time rasterised viewer
-(Rust + wgpu/Metal) that flies over whole worlds at 60+ fps (see [Viewer](#viewer)).
+Fast, multithreaded Rust (Edition 2024) CLI and library that exports Minecraft Java worlds (1.18+,
+audited for 26.3) and `.litematic` schematics to OpenUSD (binary USDC chunk layers, USDA top-level layers,
+MaterialX, Cycles) and GPU-ready caches for **`viewer`**, a cross-platform real-time `wgpu 24` + `egui 0.31`
+rasterised PBR & Gaussian-splat viewer (Windows / macOS / Linux).
 
 ## Build
 
@@ -11,24 +11,26 @@ Requires Rust ≥ 1.96 (openusd's MSRV; tested with cargo 1.99.1).
 
 ```bash
 cargo build --release --workspace   # duerer (exporter) + viewer; plain `cargo build` builds only the exporter
-mkdir -p bin && cp target/release/duerer target/release/viewer bin/
-cargo test --release --workspace    # 62 tests (first build downloads the openusd crate); real-world tests skip if the example world / client jar are absent
+cargo test --release --workspace    # 76 workspace tests (74 duerer + 2 viewer); real-world tests skip if the example world / client jar are absent
+python scripts/package_release.py --verify   # builds dist/Duerer-<platform>-<arch>.zip + .sha256 with bundled licenses, tools & smoke check
 ```
 
-`bin/` (built binaries, not in git) and `target/` (build cache) are local only. Code style: `cargo fmt`
-(`rustfmt.toml`, wide lines) and `cargo clippy --workspace` are clean.
+Windows builds use static CRT (`+crt-static` in `.cargo/config.toml`) so `duerer.exe` and `viewer.exe` ship
+without external VC++ Redistributable DLL dependencies. Code style: `cargo fmt --all` (`rustfmt.toml`, wide lines)
+and `cargo clippy --workspace --all-targets -- -D warnings` are clean.
 
 ## Usage
 
 ```bash
-duerer info <world-dir>
-duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x1,z1,x2,z2]
+duerer info <world-dir|schematic.litematic> [--json]
+duerer export <world-dir|schematic.litematic> --out <out-dir> [--resourcepack <pack>]... [--region=x1,z1,x2,z2]
               [--dimension overworld|the_nether|the_end|ns:id] [--threads N]
               [--client-jar <jar>] [--no-textures] [--no-cave-cull] [--no-wall-seeds]
               [--open-edges] [--water-opacity F] [--format usdc|usda] [--no-greedy] [--no-biome-tint] [--biome-blend R] [--tint-step S] [--light-strength K] [--no-emission]
               [--lod] [--lod-center=x,z] [--lod-distances d1,d2,d3] [--lod-splats] [--texture-scale N]
-              [--no-pbr] [--pbr-emission K]
+              [--no-pbr] [--pbr-emission K] [--no-materialx] [--usd-lights] [--incremental] [--json]
               [--viewer-cache] [--cache-only]
+duerer export-litematic <schematic.litematic> --out <out-dir> [same options]
 ```
 
 * `--viewer-cache` also writes `<out>/viewer_cache/` for the real-time viewer (implies `--lod`);
@@ -38,9 +40,14 @@ duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x
   `--region=-256,-160,-193,-97`. Without it, the whole dimension is exported (mind disk space,
   roughly 70 MB of USDC per dense region).
 * Textures and block models come from the resource packs (first wins) and the vanilla client jar,
-  auto-detected from the world version (`~/Library/Application Support/minecraft/versions/<v>/<v>.jar`,
-  `~/.minecraft`, `%APPDATA%/.minecraft`). If none is found, Dürer prints a clear
+  auto-detected across **ModsUndBots**, Official Minecraft, Modrinth, and PrismLauncher on Windows,
+  macOS, and Linux (`duerer info` shows the detected jar). If none is found, Dürer prints a clear
   `WARNING: NO ASSETS AVAILABLE … FLAT COLOURS` and exports one-colour cubes.
+* **Incremental exports (`--incremental`, since v0.6.0):** saves `<out>/duerer_incremental.json` with
+  per-chunk `(LastUpdate, InhabitedTime, data_hash)` and options fingerprint, skipping unchanged chunks
+  and clean LOD tiles while refreshing root/region manifests.
+* **Direct `.litematic` export (since v0.6.0):** pass a `.litematic` file to `duerer export` (auto-detected)
+  or `duerer export-litematic` to export Litematica schematics through the full USD/MaterialX/LOD/splat/viewer pipeline.
 * **Closed edges (default since v0.1.1):** a `--region` export is capped with side walls that
   show the real cross-section (stone, ores, caves, water), plus a floor under bedrock. Caves cut
   by the walls are kept; sealed caves are still removed. `--open-edges` restores the open
@@ -65,9 +72,10 @@ duerer export <world-dir> --out <out-dir> [--resourcepack <pack>]... [--region=x
   quantised to steps of `--tint-step` (default 8) so the number of materials stays small. Spruce and birch
   leaves, lily pads, redstone dust (by power) and stems (by age) use their fixed colours.
   `--no-biome-tint` uses plains colours everywhere.
-* **Block entities (since v0.1.4):** chests (normal, trapped, ender, copper; single/double), standing and
-  wall signs, beds, shulker boxes, mob/player heads, and standing/wall banners are built from the game's
-  entity models and entity textures.
+* **Block entities (since v0.1.4, expanded in v0.6.0):** chests (normal, trapped, ender, copper; single/double), standing and
+  wall signs, ceiling and wall hanging signs (with chains + text), beds, shulker boxes, mob/player heads,
+  standing/wall banners, decorated pots, bells, conduits, and lectern/enchanting books are built from the
+  game's entity models and entity textures.
 * **Sign text and banner patterns (since v0.1.5)** come from the block-entity NBT. Text is drawn in the
   game's bitmap font (ascii, accented, non-Latin European pages, so umlauts and © work), laid out like the
   game (4 lines, centred, dye colour darkened ×0.4, glowing text → emissive). Banners stack every
@@ -128,7 +136,9 @@ the native Cycles network (`materials_cycles.usda`) gets the same via `cycles_no
 and `cycles_separate_color`. Emission from the pack replaces Dürer's bright-pixel guess on light blocks and
 makes other blocks glow (`--pbr-emission K`, default 1, 0 = off). PBR maps of the *base* texture layer are
 used (tint overlays such as the grass side overlay have none). `--no-pbr` ignores them. Not used: height
-(parallax), porosity/subsurface, F0 of non-metals, OptiFine connected textures (CTM) and the viewer cache.
+(parallax), porosity/subsurface, F0 of non-metals, OptiFine connected textures (CTM).
+Since v0.6.0, LabPBR normal + AO and ORM maps are also written to `<out>/viewer_cache/atlas_pbr.bin` for the real-time viewer,
+and MaterialX (`materials_mtlx.usda` / `world_mtlx.usda`) is emitted alongside `UsdPreviewSurface` and Cycles unless `--no-materialx` is passed.
 
 ### Hybrid LODs: meshes + Gaussian splats (`--lod-splats`, v0.4.0)
 
@@ -159,7 +169,11 @@ writes a flattened stage with one level visible everywhere for that. Since v0.4.
 ```
 <out>/world.usda          root stage (open this), Y-up, metersPerUnit = 1
 <out>/world_cycles.usda   world.usda + sun/sky + native Cycles materials (for the Cycles Hydra delegate)
+<out>/world_mtlx.usda     world.usda + sun/sky + MaterialX (ND_standard_surface) materials
 <out>/materials.usda      one UsdPreviewSurface material per texture stack
+<out>/materials_mtlx.usda MaterialX material library (skipped with --no-materialx)
+<out>/lights.usda         sun/sky DomeLight + DistantLight (plus UsdLuxSphereLight prims with --usd-lights)
+<out>/duerer_incremental.json  (--incremental) chunk/tile fingerprint cache for skipping clean chunks
 <out>/regions/r.X.Z.usda  the chunks of one region (references), or with --lod one payload prim per tile
                           plus the static LOD choice of its chunks
 <out>/chunks/c.X.Z.usdc   one layer per chunk (.usda with --format usda): /World/Chunks/c_X_Z, one Mesh per material
@@ -189,16 +203,16 @@ instead of all arcs on `/World` makes loading chunks ~50× faster.
 ## Viewer
 
 ```bash
-cd Versions/v0.5.1
 duerer export <world> --out <out> --cache-only [--region=…]      # or --viewer-cache next to the USD export
 cargo run --release -p viewer -- <out>                            # <out> or <out>/viewer_cache
 ```
 
-Controls (Minecraft creative flight, since v0.2.1): the mouse is captured at start (click into the window to
+Controls (Minecraft creative flight, since v0.2.1; `egui` HUD/Inspector since v0.6.0): the mouse is captured at start (click into the window to
 capture it again), **mouse** look, **WASD** move horizontally, **Space** up, **Shift** down, **Ctrl** or
 **double-tap W** sprint (×2, wider FOV), **mouse wheel** fly speed (default 10.9 blocks/s like Minecraft),
-**F1** hide the HUD, **F2** screenshot to `<cache>/screenshots/`, **F3** tint by LOD level, **F4** shadows on/off,
-**F6** ambient occlusion on/off, **F7** bloom on/off, **[ / ]** sun lower / higher, **Shift+[ / ]** turn the sun,
+**F1** hide the HUD, **Tab** toggle the `egui` Inspector panel (live telemetry, sun/exposure/LOD sliders, feature toggles, camera copy),
+**F2** screenshot to `<cache>/screenshots/`, **F3** tint by LOD level, **F4** shadows on/off,
+**F6** ambient occlusion on/off, **F7** bloom on/off, **F8** LabPBR shading on/off, **[ / ]** sun lower / higher, **Shift+[ / ]** turn the sun,
 **V** vsync on/off,
 **P** print the camera as `--pos/--look`, **Esc** release mouse (again: quit; Cmd+Q also quits). The window title shows frame time
 (p50/p99), GPU time of the frame, draw calls (view and shadows), nodes fading between levels, triangles, resident MB and pending loads; the graph in the
@@ -212,7 +226,7 @@ Options: `--px N` LOD threshold (a level is refined while one of its cells cover
 **P** in the viewer to print the current values), `--screenshot out.png [--after s]` (save one frame and exit),
 `--bench low|high|turn|horizon|all [--bench-out f.json]` (scripted flight, no vsync, prints frame/GPU/CPU percentiles),
 `--fade S` LOD cross-fade duration (0.35 s, 0 = hard switch), `--exposure X` (0.72), `--sun elevation,azimuth`
-(48,35 degrees), `--no-fx` or `--fx shadows,ao,bloom` (which effects start on).
+(48,35 degrees), `--no-fx` or `--fx shadows,ao,bloom` (which effects start on), `--no-pbr` (disable LabPBR shading), `--version`.
 
 **Cache layout** (`viewer_cache/`, details in `src/vcache.rs`): `manifest.json` (levels, files, materials, one
 row per node), `tiles/r.X.Z.bin` (all tiles of a region at levels 0–3), `coarse.bin` (levels 4–8),
@@ -261,33 +275,32 @@ Frame (since v0.3.0, `viewer/src/render.rs`, shaders `common.wgsl` / `shader.wgs
 
 ## Tools
 
-* `tools/run_test.sh <desc> [--render] [--no-verify] [--expect x1,z1,x2,z2] -- <export args>`
-  (`DUERER_EXPORT_ROOT=/Volumes/…` writes the run folder to another disk): writes
-  `export/<version>_<YYYYMMDD-HHMM>_<desc>/` with `run.log`, `/usr/bin/time -l` output,
-  verification and optional Blender renders.
+* `tools/run_test.py` (cross-platform) / `tools/run_test.sh`: writes `export/<version>_<YYYYMMDD-HHMM>_<desc>/`
+  with `run.log`, verification, and optional Blender renders.
+* `tools/usdview_lod.py` / `tools/usdview_lod.sh`: cross-platform `usdview` launcher with the `duererLod` plugin
+  and Blender OCIO auto-detection.
 * `tools/verify_usd.py <world.usda> [x1 z1 x2 z2]`: usdchecker checks (UsdValidation),
-  prim/mesh/material counts and composed bbox vs. the requested block box. Run with the venv at
-  `<project>/.venv-usd` (`pip install usd-core`).
+  prim/mesh/material counts and composed bbox vs. the requested block box (see `tools/requirements.txt`).
 * `tools/compare_stages.py <a/world.usda> <b/world.usda>`: value-by-value comparison of two
   composed stages (prims, types, all attribute values, relationship targets).
 * `tools/compare_area.py <a/world.usda> <b/world.usda>`: total surface area per (material,
   face direction). Greedy and non-greedy exports of the same area must match exactly.
-* `tools/blender_render.py`: headless Blender import plus Cycles renders (oblique + top-down; optional
-  close-up with `cam=x,y,z target=x,y,z [lens=mm] [lamp=W] [night=moon] [exposure=EV] [name=file]` in Minecraft coordinates;
-  `lamp` adds a point light at the camera for enclosed interiors):
-  `"/Applications/Blender 5.app/Contents/MacOS/Blender" -b --factory-startup -P tools/blender_render.py -- <world.usda> <out-dir> [samples] [res]`
+* `tools/blender_render.py`: headless Blender 5.x import plus Cycles renders (auto-detects Blender on Windows,
+  macOS, and Linux).
+* `scripts/package_release.py`: packages `duerer`, `viewer`, runtime dependencies, `tools/`, and
+  `ThirdParty/THIRD_PARTY_LICENSES.txt` into `dist/Duerer-<platform>-<arch>.zip` with SHA-256 verification.
 
 ## What is exported
 
 * All blocks with JSON models: full blocks, stairs, slabs, fences, walls, panes, plants (cross),
   torches, rails and so on. This covers blockstate variants and multipart, element rotation and rescale,
-  variant x/y rotation, UV rotation and tint (fixed plains colours).
+  variant x/y rotation, `uvlock: true` UV counter-rotation, deterministic position-seeded random variants,
+  UV rotation and biome/colormap tints.
 * Water and lava as separate fluid meshes and materials (top surface at 14/16, flat).
   Waterlogged blocks, kelp and seagrass also get water.
 * Culling: faces hidden by a full opaque neighbour side (also across chunk and region borders);
   glass, ice, slime and honey hide faces against themselves; faces not reachable from the sky
   (sealed caves) are removed by a flood fill.
 
-Not yet: the block-entity gaps listed above, uvlock,
-random variants, animated textures, mobs, MaterialX (Blender 5.3 ignores it anyway), LOD, instancing, incremental export.
+Not yet: player skins (Steve is used), unifont-only CJK glyphs, animated textures (cropped to frame 0), mobs, USD point instancing.
 These are marked as `TODO(...)` in the code.

@@ -2,18 +2,11 @@
 //!
 //! Coordinates: block-local, 0..1 on each axis, Minecraft axes (X east, Y up, Z south).
 //!
-//! TODO(uvlock): `uvlock: true` is ignored (texture orientation on some rotated stairs/fences
-//!   differs slightly from the game).
-//! TODO(random-variants): weighted variant lists use the first entry; the game picks one per
-//!   position with a seeded random. Needs the position → do it in the mesher.
-//! TODO(block-entities): chests, signs, beds, banners, heads, shulker boxes, decorated pots
-//!   have no JSON elements (rendered by entity renderers) and are skipped. Plan: separate
-//!   per-chunk `BlockEntities` scope with point instancers pointing at prototype meshes.
 //! TODO(instancing): `Baked` is already position-independent; repeated shapes could be
 //!   exported once as prototypes (UsdGeomPointInstancer) instead of merged into chunk meshes.
 
-use crate::assets::{split_id, Assets};
-use crate::biome::{default_color, tint_of, Tint, TintKind};
+use crate::assets::{Assets, split_id};
+use crate::biome::{Tint, TintKind, default_color, tint_of};
 use crate::registry::BlockState;
 use crate::textures::{Layer, MatKind, Materials};
 use anyhow::Result;
@@ -127,6 +120,8 @@ pub struct Baked {
     pub tint_tpls: Vec<(u32, TintKind)>,
     /// Template for the fluid surface (water is biome-tinted).
     pub fluid_tint: Option<(u32, TintKind)>,
+    /// Optional weighted random variants `(weight, quads)`. Empty when the blockstate has a single variant.
+    pub variant_quads: Vec<(u32, Vec<Quad>)>,
 }
 
 #[derive(Clone)]
@@ -134,6 +129,7 @@ struct Applied {
     model: String,
     x: i32,
     y: i32,
+    uvlock: bool,
 }
 
 struct ResolvedModel {
@@ -196,6 +192,17 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 }
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn norm3(v: [f32; 3]) -> [f32; 3] {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+    [v[0] / l, v[1] / l, v[2] / l]
+}
+fn face_uv_axes(d: Dir) -> ([f32; 3], [f32; 3]) {
+    let c = face_corners(d, [0.0; 3], [16.0; 3]);
+    (norm3(sub(c[3], c[0])), norm3(sub(c[1], c[0])))
 }
 
 /// Corners [TL, BL, BR, TR] of a face (model space 0..16), CCW seen from outside.
@@ -272,13 +279,32 @@ fn variant_key_matches(key: &str, s: &BlockState) -> bool {
     })
 }
 
-fn applied_from(v: &Value) -> Option<Applied> {
-    let v = if let Some(a) = v.as_array() { a.first()? } else { v };
+fn applied_one(v: &Value) -> Option<Applied> {
     Some(Applied {
         model: norm_id(v.get("model")?.as_str()?),
         x: v.get("x").and_then(Value::as_i64).unwrap_or(0) as i32,
         y: v.get("y").and_then(Value::as_i64).unwrap_or(0) as i32,
+        uvlock: v.get("uvlock").and_then(Value::as_bool).unwrap_or(false),
     })
+}
+
+fn applied_choices(v: &Value) -> Vec<(u32, Applied)> {
+    if let Some(arr) = v.as_array() {
+        arr.iter()
+            .filter_map(|item| {
+                let a = applied_one(item)?;
+                let w = item.get("weight").and_then(Value::as_u64).unwrap_or(1).clamp(1, u32::MAX as u64) as u32;
+                Some((w, a))
+            })
+            .collect()
+    } else {
+        applied_one(v).map(|a| vec![(1, a)]).unwrap_or_default()
+    }
+}
+
+fn applied_from(v: &Value) -> Option<Applied> {
+    let v = if let Some(a) = v.as_array() { a.first()? } else { v };
+    applied_one(v)
 }
 
 impl<'a> Baker<'a> {
@@ -328,10 +354,10 @@ impl<'a> Baker<'a> {
                     }
                 }
             }
-            if elements.is_none() {
-                if let Some(e) = j.get("elements").and_then(Value::as_array) {
-                    elements = Some(e.clone());
-                }
+            if elements.is_none()
+                && let Some(e) = j.get("elements").and_then(Value::as_array)
+            {
+                elements = Some(e.clone());
             }
             cur = j.get("parent").and_then(Value::as_str).map(norm_id);
         }
@@ -351,24 +377,29 @@ impl<'a> Baker<'a> {
         None
     }
 
-    fn applied_models(&mut self, s: &BlockState) -> Vec<Applied> {
+    /// Returns weighted variant choices `(weight, applied_list)`.
+    /// Single-variant blockstates and multipart blocks return a 1-element vec.
+    fn applied_variants(&mut self, s: &BlockState) -> Vec<(u32, Vec<Applied>)> {
         let Some(bs) = self.blockstate(&s.name) else { return vec![] };
-        let mut out = Vec::new();
         if let Some(vars) = bs.get("variants").and_then(Value::as_object) {
             if let Some((_, v)) = vars.iter().find(|(k, _)| variant_key_matches(k, s)) {
-                out.extend(applied_from(v));
+                return applied_choices(v).into_iter().map(|(w, a)| (w, vec![a])).collect();
             }
-        } else if let Some(parts) = bs.get("multipart").and_then(Value::as_array) {
+            return vec![];
+        }
+        if let Some(parts) = bs.get("multipart").and_then(Value::as_array) {
+            let mut out = Vec::new();
             for part in parts {
                 let ok = part.get("when").map(|w| when_matches(w, s)).unwrap_or(true);
-                if ok {
-                    if let Some(a) = part.get("apply").and_then(applied_from) {
-                        out.push(a);
-                    }
+                if ok && let Some(a) = part.get("apply").and_then(applied_from) {
+                    out.push(a);
                 }
             }
+            if !out.is_empty() {
+                return vec![(1, out)];
+            }
         }
-        out
+        vec![]
     }
 
     fn fluid_of(s: &BlockState) -> Fluid {
@@ -401,18 +432,30 @@ impl<'a> Baker<'a> {
             _ => 0,
         };
         let mut quads = Vec::new();
+        let mut variant_quads: Vec<(u32, Vec<Quad>)> = Vec::new();
         if INVISIBLE.contains(&short.as_str()) {
             // nothing
         } else if self.flat {
             if !matches!(short.as_str(), "water" | "lava" | "bubble_column") {
                 let mat = self.mats.flat(&short, flat_color(&short), MatKind::Opaque);
                 for d in Dir::ALL {
-                    quads.push(self.make_quad(d, [0.0; 3], [16.0; 3], [0.0, 0.0, 16.0, 16.0], 0, mat, Some(d), None, 0, 0)?);
+                    quads.push(self.make_quad(d, [0.0; 3], [16.0; 3], [0.0, 0.0, 16.0, 16.0], 0, mat, Some(d), None, 0, 0, false)?);
                 }
             }
         } else {
-            for a in self.applied_models(s) {
-                self.bake_model(&a, s, &mut quads)?;
+            let choices = self.applied_variants(s);
+            let multi = choices.len() > 1;
+            for (ci, (w, apps)) in choices.into_iter().enumerate() {
+                let mut vq = Vec::new();
+                for a in &apps {
+                    self.bake_model(a, s, &mut vq)?;
+                }
+                if ci == 0 {
+                    quads = vq.clone();
+                }
+                if multi {
+                    variant_quads.push((w, vq.into_iter().flatten().collect()));
+                }
             }
             if quads.is_empty() && fluid == Fluid::None {
                 // Block entities (chests, signs, beds, ...) have no JSON elements.
@@ -430,6 +473,22 @@ impl<'a> Baker<'a> {
                     }
                 }
             }
+            // Attachment block entities on blocks that also have JSON frame/stand geometry (bells, books).
+            if let Some(parts) = crate::entity::attachment_geometry(s) {
+                for p in &parts {
+                    let mat = self.mats.get(self.assets, &p.layers, None)?;
+                    for (pos, uv) in crate::entity::part_quads(p) {
+                        let e1 = sub(pos[1], pos[0]);
+                        let e2 = sub(pos[3], pos[0]);
+                        let n = cross(e1, e2);
+                        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                        if l > 1e-7 {
+                            let normal = [n[0] / l, n[1] / l, n[2] / l];
+                            quads.push(Some(Quad { pos, uv, normal, mat, cull: None, merge: None, boundary: None, tint: None }));
+                        }
+                    }
+                }
+            }
         }
         let mut quads: Vec<Quad> = quads.into_iter().flatten().collect();
         // Light-emitting blocks: emissive variants of their materials. If the block has a
@@ -439,7 +498,7 @@ impl<'a> Baker<'a> {
         if level > 0 {
             let e = crate::light::Emit { mode: crate::light::emit_mode(s), level };
             let restricted = quads.iter().any(|q| self.mats.list[q.mat as usize].layers.iter().any(|l| crate::light::is_glow_texture(&l.tex)));
-            for q in quads.iter_mut() {
+            for q in quads.iter_mut().chain(variant_quads.iter_mut().flat_map(|(_, v)| v.iter_mut())) {
                 let (layers, force) = {
                     let m = &self.mats.list[q.mat as usize];
                     (m.layers.clone(), m.force)
@@ -493,7 +552,7 @@ impl<'a> Baker<'a> {
         let self_cull = !opaque && (short.contains("glass") && !short.contains("pane") || short.ends_with("ice") || short == "slime_block" || short == "honey_block");
         let no_geometry = quads.is_empty() && fluid == Fluid::None && !INVISIBLE.contains(&short.as_str());
         let fluid_tint = (fluid == Fluid::Water && !self.flat).then(|| (self.template(vec![("minecraft:block/water_still".into(), true)], Some(MatKind::Water)), TintKind::Water));
-        let mut tint_tpls: Vec<(u32, TintKind)> = quads.iter().filter_map(|q| q.tint).chain(fluid_tint).collect();
+        let mut tint_tpls: Vec<(u32, TintKind)> = quads.iter().chain(variant_quads.iter().flat_map(|(_, v)| v.iter())).filter_map(|q| q.tint).chain(fluid_tint).collect();
         tint_tpls.sort();
         tint_tpls.dedup();
         let mut side_faces: [Vec<([u16; 4], bool)>; 6] = Default::default();
@@ -520,6 +579,7 @@ impl<'a> Baker<'a> {
             join_same: !short.contains("leaves"),
             tint_tpls,
             fluid_tint,
+            variant_quads,
         })
     }
 
@@ -577,7 +637,7 @@ impl<'a> Baker<'a> {
         }
         for p in pend {
             let mat = self.mats.get(self.assets, &p.layers, None)?;
-            let mut q = self.make_quad(p.dir, p.from, p.to, p.uv, p.rot, mat, p.cull, p.erot.as_ref(), a.x, a.y)?;
+            let mut q = self.make_quad(p.dir, p.from, p.to, p.uv, p.rot, mat, p.cull, p.erot.as_ref(), a.x, a.y, a.uvlock)?;
             if let (Some(q), Some(k)) = (q.as_mut(), p.kind) {
                 let spec: Vec<(String, bool)> = p.layers.iter().zip(&p.biome).map(|(l, &b)| (l.tex.clone(), b)).collect();
                 q.tint = Some((self.template(spec, None), k));
@@ -611,10 +671,19 @@ impl<'a> Baker<'a> {
         erot: Option<&Value>,
         vx: i32,
         vy: i32,
+        uvlock: bool,
     ) -> Result<Option<Quad>> {
         let corners = face_corners(dir, from, to);
         let uvl = [[uv[0], uv[1]], [uv[0], uv[3]], [uv[2], uv[3]], [uv[2], uv[1]]];
         let shift = (rot.rem_euclid(360) / 90) as usize;
+        let uv_basis = (uvlock && (vx != 0 || vy != 0)).then(|| {
+            let (ou, ov) = face_uv_axes(dir);
+            let um = rot_variant(ou, vx, vy, 0.0);
+            let vm = rot_variant(ov, vx, vy, 0.0);
+            let rdir = rotate_dir(dir, vx, vy);
+            let (uw, vw) = face_uv_axes(rdir);
+            (um, vm, uw, vw)
+        });
         let mut pos = [[0f32; 3]; 4];
         let mut st = [[0f32; 2]; 4];
         for i in 0..4 {
@@ -625,6 +694,12 @@ impl<'a> Baker<'a> {
             p = rot_variant(p, vx, vy, 8.0);
             pos[i] = [p[0] / 16.0, p[1] / 16.0, p[2] / 16.0];
             let u = uvl[(i + shift) % 4];
+            let u = if let Some((um, vm, uw, vw)) = uv_basis {
+                let (du, dv) = (u[0] - 8.0, u[1] - 8.0);
+                [8.0 + dot(um, uw) * du + dot(vm, uw) * dv, 8.0 + dot(um, vw) * du + dot(vm, vw) * dv]
+            } else {
+                u
+            };
             st[i] = [u[0] / 16.0, 1.0 - u[1] / 16.0];
         }
         let n = cross(sub(pos[1], pos[0]), sub(pos[3], pos[0]));
@@ -820,6 +895,18 @@ mod tests {
         assert!(log.opaque);
         let east = log.quads.iter().find(|q| q.cull == Some(Dir::East)).unwrap();
         assert!(b.mats.list[east.mat as usize].name.contains("oak_log_top"));
+
+        // Weighted variants (stone has 4 rotated variants in vanilla)
+        let stone_multi = b.bake(&st("stone", &[])).unwrap();
+        assert!(stone_multi.variant_quads.len() >= 2, "stone has multiple weighted variants: {}", stone_multi.variant_quads.len());
+
+        // uvlock: true keeps top-face UVs world-aligned across y=90 rotation
+        let q_no_lock = b.make_quad(Dir::Up, [0.0; 3], [16.0; 3], [0.0, 0.0, 16.0, 16.0], 0, 0, Some(Dir::Up), None, 0, 90, false).unwrap().unwrap();
+        let q_uvlock = b.make_quad(Dir::Up, [0.0; 3], [16.0; 3], [0.0, 0.0, 16.0, 16.0], 0, 0, Some(Dir::Up), None, 0, 90, true).unwrap().unwrap();
+        assert_ne!(q_no_lock.uv, q_uvlock.uv);
+        // Corner 1 of unrotated Up was (0, 16, 16), which moves under y=90 to (0, 16, 0) = world TL -> uvlock maps it to (0, 1)
+        assert_eq!(q_uvlock.uv, [[1.0, 1.0], [0.0, 1.0], [0.0, 0.0], [1.0, 0.0]]);
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

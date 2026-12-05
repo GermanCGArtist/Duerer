@@ -1,8 +1,12 @@
 [package]
 name = "duerer"
-version = "0.5.1"
-edition = "2021"
+version = "0.6.0"
+edition = "2024"
 description = "Fast multithreaded Minecraft Java (1.18+) to OpenUSD exporter"
+
+[lib]
+name = "duerer"
+path = "src/lib.rs"
 
 [[bin]]
 name = "duerer"
@@ -17,9 +21,14 @@ lz4_flex = "0.11"
 serde_json = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
-libc = "0.2"
 openusd = "0.8"
 rustc-hash = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Foundation"] }
 
 [profile.release]
 opt-level = 3

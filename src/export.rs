@@ -1,18 +1,14 @@
 //! Export pipeline: tiles (one per region) → load → bake states → flood → mesh → USDA.
-//!
-//! TODO(incremental): store per-chunk (LastUpdate, InhabitedTime, hash of block data) in a
-//!   manifest next to world.usda; on re-export skip chunks whose hash is unchanged and only
-//!   rewrite their layer + the region layer.
 
 use crate::anvil::{self, ChunkColumn, RegionFile};
 use crate::assets::Assets;
-use crate::mesh::{collect_tints, Clip, Tile, TintCtx};
+use crate::mesh::{Clip, Tile, TintCtx, collect_tints};
 use crate::model::{Baked, Baker};
 use crate::registry::Registry;
 use crate::textures::Materials;
 use crate::usd;
 use crate::world;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -54,6 +50,14 @@ pub struct Options {
     /// Resource-pack PBR maps (LabPBR) -> normal / ORM textures and emission.
     pub pbr: bool,
     pub pbr_emission: f32,
+    /// Skip re-meshing and rewriting unchanged chunks/tiles using `duerer_incremental.json`.
+    pub incremental: bool,
+    /// Write MaterialX layers (`materials_mtlx.usda` + `world_mtlx.usda`).
+    pub materialx: bool,
+    /// Author `UsdLuxSphereLight` prims for small light-emitting blocks in `lights.usda`.
+    pub usd_lights: bool,
+    /// Quiet human stdout output (caller prints machine-readable JSON).
+    pub quiet: bool,
 }
 
 /// Non-empty meshes of a chunk with their materials, sorted by material name.
@@ -63,16 +67,29 @@ fn sorted_meshes<'a>(ms: &'a BTreeMap<u32, crate::mesh::MeshBuf>, mats: &'a [cra
     v
 }
 
+#[cfg(unix)]
 pub fn peak_rss_bytes() -> u64 {
     unsafe {
         let mut u: libc::rusage = std::mem::zeroed();
         libc::getrusage(libc::RUSAGE_SELF, &mut u);
-        if cfg!(target_os = "macos") {
-            u.ru_maxrss as u64
-        } else {
-            u.ru_maxrss as u64 * 1024
-        }
+        if cfg!(target_os = "macos") { u.ru_maxrss as u64 } else { u.ru_maxrss as u64 * 1024 }
     }
+}
+
+#[cfg(windows)]
+pub fn peak_rss_bytes() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 { pmc.PeakWorkingSetSize as u64 } else { 0 }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn peak_rss_bytes() -> u64 {
+    0
 }
 
 #[derive(Default, Debug)]
@@ -87,16 +104,50 @@ struct Timers {
 
 pub fn run(o: &Options) -> Result<serde_json::Value> {
     let t0 = Instant::now();
-    let info = world::read_world_info(&o.world)?;
-    let rdir = world::region_dir(&o.world, &o.dimension)?;
-    println!(
-        "world: {} | version {} (DataVersion {}) | dimension {} | regions in {}",
-        info.level_name.as_deref().unwrap_or("?"),
-        info.version_name.as_deref().unwrap_or("?"),
-        info.data_version.map(|d| d.to_string()).unwrap_or("?".into()),
-        o.dimension,
-        rdir.display()
-    );
+    let reg = Registry::new();
+    let is_litematic = crate::litematic::is_litematic_path(&o.world);
+    let (info, source_kind, rdir, region_set, synth_chunks): (world::WorldInfo, &'static str, Option<PathBuf>, BTreeSet<(i32, i32)>, HashMap<(i32, i32), ChunkColumn>) =
+        if is_litematic {
+            let lit = crate::litematic::Litematic::load(&o.world)?;
+            let info = world::WorldInfo {
+                version_name: None,
+                data_version: (lit.metadata.minecraft_data_version > 0).then_some(lit.metadata.minecraft_data_version),
+                level_name: Some(lit.metadata.name.clone()),
+            };
+            let mut map = HashMap::new();
+            for c in lit.to_chunks(&reg) {
+                map.insert((c.cx, c.cz), c);
+            }
+            let mut rset = BTreeSet::new();
+            for &(cx, cz) in map.keys() {
+                rset.insert((cx.div_euclid(32), cz.div_euclid(32)));
+            }
+            if !o.quiet {
+                println!(
+                    "schematic: {} (DataVersion {}) | {} synthetic chunks",
+                    info.level_name.as_deref().unwrap_or("?"),
+                    info.data_version.map(|d| d.to_string()).unwrap_or("?".into()),
+                    map.len()
+                );
+            }
+            (info, "litematic", None, rset, map)
+        } else {
+            let info = world::read_world_info(&o.world)?;
+            let rdir = world::region_dir(&o.world, &o.dimension)?;
+            if !o.quiet {
+                println!(
+                    "world: {} | version {} (DataVersion {}) | dimension {} | regions in {}",
+                    info.level_name.as_deref().unwrap_or("?"),
+                    info.version_name.as_deref().unwrap_or("?"),
+                    info.data_version.map(|d| d.to_string()).unwrap_or("?".into()),
+                    o.dimension,
+                    rdir.display()
+                );
+            }
+            let regions = world::list_regions(&rdir)?;
+            let rset: BTreeSet<(i32, i32)> = regions.iter().map(|(x, z, _)| (*x, *z)).collect();
+            (info, "world", Some(rdir), rset, HashMap::new())
+        };
 
     // ---- assets ----
     let mut assets = Assets::empty();
@@ -105,7 +156,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         for p in &o.resourcepacks {
             assets.push(p).with_context(|| format!("resource pack {}", p.display()))?;
         }
-        let jar = o.client_jar.clone().or_else(|| info.version_name.as_deref().and_then(world::find_client_jar));
+        let jar = o.client_jar.clone().or_else(|| info.version_name.as_deref().and_then(world::find_client_jar)).or_else(|| world::find_client_jar(""));
         match jar {
             Some(j) => assets.push(&j)?,
             None => {
@@ -118,32 +169,47 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
     if assets.is_empty() {
         texture_note = "WARNING: NO ASSETS AVAILABLE (no client jar / resource pack). Falling back to FLAT COLOURS: every block is a plain cube with one colour per block type, no textures, no block models.".into();
     }
-    if !texture_note.is_empty() {
+    if !texture_note.is_empty() && !o.quiet {
         println!("{texture_note}");
     }
-    println!("asset sources: {:?}", assets.describe());
+    if !o.quiet {
+        println!("asset sources: {:?}", assets.describe());
+    }
 
     // ---- work list ----
-    let regions = world::list_regions(&rdir)?;
-    let region_set: BTreeSet<(i32, i32)> = regions.iter().map(|(x, z, _)| (*x, *z)).collect();
     let mut by_region: BTreeMap<(i32, i32), Vec<(i32, i32)>> = BTreeMap::new();
-    match o.region {
-        Some(c) => {
-            for cz in c.z1.div_euclid(16)..=c.z2.div_euclid(16) {
-                for cx in c.x1.div_euclid(16)..=c.x2.div_euclid(16) {
-                    let r = (cx.div_euclid(32), cz.div_euclid(32));
-                    if region_set.contains(&r) {
-                        by_region.entry(r).or_default().push((cx, cz));
+    if is_litematic {
+        for &(cx, cz) in synth_chunks.keys() {
+            if let Some(c) = o.region {
+                let (bx0, bx1, bz0, bz1) = (cx * 16, cx * 16 + 15, cz * 16, cz * 16 + 15);
+                if bx1 < c.x1 || bx0 > c.x2 || bz1 < c.z1 || bz0 > c.z2 {
+                    continue;
+                }
+            }
+            by_region.entry((cx.div_euclid(32), cz.div_euclid(32))).or_default().push((cx, cz));
+        }
+        for v in by_region.values_mut() {
+            v.sort();
+        }
+    } else {
+        match o.region {
+            Some(c) => {
+                for cz in c.z1.div_euclid(16)..=c.z2.div_euclid(16) {
+                    for cx in c.x1.div_euclid(16)..=c.x2.div_euclid(16) {
+                        let r = (cx.div_euclid(32), cz.div_euclid(32));
+                        if region_set.contains(&r) {
+                            by_region.entry(r).or_default().push((cx, cz));
+                        }
                     }
                 }
             }
-        }
-        None => {
-            for &(rx, rz) in &region_set {
-                let v = by_region.entry((rx, rz)).or_default();
-                for lz in 0..32 {
-                    for lx in 0..32 {
-                        v.push((rx * 32 + lx, rz * 32 + lz));
+            None => {
+                for &(rx, rz) in &region_set {
+                    let v = by_region.entry((rx, rz)).or_default();
+                    for lz in 0..32 {
+                        for lx in 0..32 {
+                            v.push((rx * 32 + lx, rz * 32 + lz));
+                        }
                     }
                 }
             }
@@ -160,7 +226,40 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         std::fs::create_dir_all(o.out.join("overview"))?;
     }
 
-    let reg = Registry::new();
+    let fingerprint = crate::incremental::options_fingerprint(&crate::incremental::FingerprintInput {
+        world: &o.world,
+        resourcepacks: &o.resourcepacks,
+        client_jar: o.client_jar.as_deref(),
+        no_textures: o.no_textures,
+        region: o.region,
+        dimension: &o.dimension,
+        cave_cull: o.cave_cull,
+        seed_walls: o.seed_walls,
+        closed_edges: o.closed_edges,
+        water_opacity: o.water_opacity,
+        format_ext: o.format.ext(),
+        greedy: o.greedy,
+        biome_tint: o.biome_tint,
+        biome_blend: o.biome_blend,
+        tint_step: o.tint_step,
+        light_strength: o.light_strength,
+        emission: o.emission,
+        lod: o.lod,
+        lod_center: o.lod_center,
+        lod_distances: o.lod_distances,
+        texture_scale: o.texture_scale,
+        viewer_cache: o.viewer_cache,
+        cache_only: o.cache_only,
+        lod_splats: o.lod_splats,
+        pbr: o.pbr,
+        pbr_emission: o.pbr_emission,
+        materialx: o.materialx,
+        usd_lights: o.usd_lights,
+    });
+    let prev_manifest = if o.incremental { crate::incremental::Manifest::load(&o.out) } else { None };
+    let mut next_manifest = crate::incremental::Manifest::new(fingerprint.clone());
+    let (mut reused_chunks, mut rebuilt_chunks) = (0usize, 0usize);
+
     let mut mats = Materials::new(o.out.clone(), o.texture_scale);
     mats.light_strength = o.light_strength;
     mats.pbr = o.pbr;
@@ -193,6 +292,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
     let mut block_entities = 0usize;
     let mut chunks_requested = 0usize;
     let (mut ymin, mut ymax) = (i32::MAX, i32::MIN);
+    let mut usd_lights: Vec<crate::light::UsdPointLight> = Vec::new();
 
     for ((rx, rz), chunks) in &by_region {
         chunks_requested += chunks.len();
@@ -203,43 +303,50 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
 
         // ---- load (tile incl. halo) ----
         let t = Instant::now();
-        let mut files: HashMap<(i32, i32), RegionFile> = HashMap::new();
-        for frz in cz0.div_euclid(32)..=cz1.div_euclid(32) {
-            for frx in cx0.div_euclid(32)..=cx1.div_euclid(32) {
-                if region_set.contains(&(frx, frz)) {
-                    let p = rdir.join(format!("r.{frx}.{frz}.mca"));
-                    files.insert((frx, frz), RegionFile::open(&p)?);
-                }
-            }
-        }
         let coords: Vec<(i32, i32)> = (cz0..=cz1).flat_map(|z| (cx0..=cx1).map(move |x| (x, z))).collect();
-        let loaded: Vec<ChunkColumn> = coords
-            .par_iter()
-            .filter_map(|&(cx, cz)| {
-                let f = files.get(&(cx.div_euclid(32), cz.div_euclid(32)))?;
-                let (lx, lz) = (cx.rem_euclid(32) as usize, cz.rem_euclid(32) as usize);
-                if !f.has_chunk(lx, lz) {
-                    return None;
-                }
-                match anvil::load_chunk(f, lx, lz, &reg) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        eprintln!("chunk {cx},{cz}: {e:#}");
-                        n_errors.fetch_add(1, Ordering::Relaxed);
-                        None
+        let owned_loaded: Vec<ChunkColumn>;
+        let loaded_refs: Vec<&ChunkColumn> = if is_litematic {
+            coords.iter().filter_map(|c| synth_chunks.get(c)).collect()
+        } else {
+            let rdir_ref = rdir.as_ref().unwrap();
+            let mut files: HashMap<(i32, i32), RegionFile> = HashMap::new();
+            for frz in cz0.div_euclid(32)..=cz1.div_euclid(32) {
+                for frx in cx0.div_euclid(32)..=cx1.div_euclid(32) {
+                    if region_set.contains(&(frx, frz)) {
+                        let p = rdir_ref.join(format!("r.{frx}.{frz}.mca"));
+                        files.insert((frx, frz), RegionFile::open(&p)?);
                     }
                 }
-            })
-            .collect();
-        drop(files);
-        let partial = loaded.iter().filter(|c| !c.is_full()).count();
-        let loaded: Vec<ChunkColumn> = loaded.into_iter().filter(|c| c.is_full()).collect();
+            }
+            let raw: Vec<ChunkColumn> = coords
+                .par_iter()
+                .filter_map(|&(cx, cz)| {
+                    let f = files.get(&(cx.div_euclid(32), cz.div_euclid(32)))?;
+                    let (lx, lz) = (cx.rem_euclid(32) as usize, cz.rem_euclid(32) as usize);
+                    if !f.has_chunk(lx, lz) {
+                        return None;
+                    }
+                    match anvil::load_chunk(f, lx, lz, &reg) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            eprintln!("chunk {cx},{cz}: {e:#}");
+                            n_errors.fetch_add(1, Ordering::Relaxed);
+                            None
+                        }
+                    }
+                })
+                .collect();
+            drop(files);
+            let partial = raw.iter().filter(|c| !c.is_full()).count();
+            n_partial += partial;
+            owned_loaded = raw.into_iter().filter(|c| c.is_full()).collect();
+            owned_loaded.iter().collect()
+        };
         tm.load += t.elapsed().as_secs_f64();
-        if loaded.is_empty() {
+        if loaded_refs.is_empty() {
             continue;
         }
-        n_partial += partial;
-        n_loaded += loaded.len();
+        n_loaded += loaded_refs.len();
 
         // ---- bake any new block states ----
         let t = Instant::now();
@@ -251,12 +358,12 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
 
         // ---- dense tile ----
         let t = Instant::now();
-        let smin = loaded.iter().filter_map(|c| c.sections.first().map(|s| s.0)).min().unwrap_or(0);
-        let smax = loaded.iter().filter_map(|c| c.sections.last().map(|s| s.0)).max().unwrap_or(0);
+        let smin = loaded_refs.iter().filter_map(|c| c.sections.first().map(|s| s.0)).min().unwrap_or(0);
+        let smax = loaded_refs.iter().filter_map(|c| c.sections.last().map(|s| s.0)).max().unwrap_or(0);
         // One extra empty section on top so the sky is always above the highest block.
         let (min_y, height) = (smin * 16, ((smax - smin + 2) * 16) as usize);
         let mut tile = Tile::new(cx0, cz0, (cx1 - cx0 + 1) as usize, (cz1 - cz0 + 1) as usize, min_y, height);
-        for c in &loaded {
+        for &c in &loaded_refs {
             tile.insert(c);
         }
         tm.tile += t.elapsed().as_secs_f64();
@@ -274,8 +381,47 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
 
         // ---- mesh + write ----
         let wanted: BTreeSet<(i32, i32)> = chunks.iter().copied().collect();
-        let to_mesh: Vec<&ChunkColumn> = loaded.iter().filter(|c| wanted.contains(&(c.cx, c.cz))).collect();
+        let to_mesh: Vec<&ChunkColumn> = loaded_refs.iter().copied().filter(|c| wanted.contains(&(c.cx, c.cz))).collect();
         block_entities += to_mesh.iter().map(|c| c.block_entities).sum::<usize>();
+
+        // Optional UsdLuxSphereLight collection
+        if o.usd_lights && usd_out {
+            let states_snap = reg.snapshot();
+            for &c in &to_mesh {
+                let (lcx, lcz) = ((c.cx - tile.cx0) as usize, (c.cz - tile.cz0) as usize);
+                for (sy, _) in &c.sections {
+                    let base_y = sy * 16 - tile.min_y;
+                    if base_y < 0 || base_y as usize + 16 > tile.height {
+                        continue;
+                    }
+                    for ly in 0..16usize {
+                        let wy = sy * 16 + ly as i32;
+                        for lz in 0..16usize {
+                            let wz = c.cz * 16 + lz as i32;
+                            if let Some(cl) = o.region
+                                && (wz < cl.z1 || wz > cl.z2)
+                            {
+                                continue;
+                            }
+                            for lx in 0..16usize {
+                                let wx = c.cx * 16 + lx as i32;
+                                if let Some(cl) = o.region
+                                    && (wx < cl.x1 || wx > cl.x2)
+                                {
+                                    continue;
+                                }
+                                let id = tile.blocks[tile.idx(lcx * 16 + lx, base_y as usize + ly, lcz * 16 + lz)];
+                                if id != crate::registry::AIR
+                                    && let Some(pl) = crate::light::usd_point_light(&states_snap[id as usize], wx, wy, wz)
+                                {
+                                    usd_lights.push(pl);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // ---- biome tints: colours for new biomes, then materials for every needed colour ----
         let t = Instant::now();
@@ -363,19 +509,65 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         let detail: Option<Vec<bool>> = o.lod_splats.then(|| baked.iter().map(|b| crate::splat::is_detail(b, &baker.mats)).collect());
         let lod_ctx = (!lm.is_empty()).then(|| crate::lod::LodCtx::new_excluding(&tile, &baked, &baker.mats, &lm, &lod_keys, detail.as_deref()));
         let sun = crate::splat::sun_dir();
+        let can_skip_usd = o.incremental && !o.viewer_cache;
+        // Precompute reusable LOD tiles when --incremental --lod is active.
+        let mut lod_tile_groups: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
+        let mut reused_tiles: BTreeMap<(i32, i32), crate::incremental::TileRecord> = BTreeMap::new();
+        if o.lod {
+            for (idx, &c) in to_mesh.iter().enumerate() {
+                lod_tile_groups.entry((c.cz.div_euclid(usd::TILE), c.cx.div_euclid(usd::TILE))).or_default().push(idx);
+            }
+            if can_skip_usd {
+                for (&(tz, tx), idxs) in &lod_tile_groups {
+                    let tile_cols: Vec<&ChunkColumn> = idxs.iter().map(|&i| to_mesh[i]).collect();
+                    let tile_path = out_dir.join(usd::tile_file(tx, tz));
+                    if let Some(trec) = crate::incremental::can_reuse_tile(prev_manifest.as_ref(), &fingerprint, tx, tz, &tile_cols, &tile_path) {
+                        reused_tiles.insert((tz, tx), trec);
+                    }
+                }
+            }
+        }
+        let chunk_skip: Vec<Option<crate::incremental::ChunkRecord>> = if can_skip_usd && !o.lod {
+            to_mesh
+                .iter()
+                .map(|c| {
+                    let path = out_dir.join("chunks").join(format!("c.{}.{}.{}", c.cx, c.cz, fmt.ext()));
+                    crate::incremental::can_reuse_chunk(prev_manifest.as_ref(), &fingerprint, c, &path)
+                })
+                .collect()
+        } else if o.lod && !reused_tiles.is_empty() {
+            to_mesh
+                .iter()
+                .map(|c| {
+                    let tkey = (c.cz.div_euclid(usd::TILE), c.cx.div_euclid(usd::TILE));
+                    if reused_tiles.contains_key(&tkey) { prev_manifest.as_ref().and_then(|m| m.chunks.get(&(c.cx, c.cz)).cloned()) } else { None }
+                })
+                .collect()
+        } else {
+            vec![None; to_mesh.len()]
+        };
+
         // full meshes, coarse levels, splats per coarse level (empty without --lod-splats)
         type Lods = (BTreeMap<u32, crate::mesh::MeshBuf>, Vec<BTreeMap<u32, crate::mesh::MeshBuf>>, Vec<crate::splat::Splats>);
         type Cells = Option<(i32, Vec<crate::vcache::VCell>)>;
         type Done = (i32, i32, usize, u64, f32, f32, [usize; 3], usize, Option<Lods>, Cells);
-        let results: Vec<Result<Option<Done>>> = to_mesh
+        enum MeshRes {
+            Reused(i32, i32, crate::incremental::ChunkRecord),
+            Rebuilt(Option<Done>, i32, i32, i64, i64, u64),
+        }
+        let results: Vec<Result<MeshRes>> = to_mesh
             .par_iter()
             .zip(placed.par_iter())
-            .map(|(c, extras)| {
+            .zip(chunk_skip.par_iter())
+            .map(|((c, extras), skip)| {
+                if let Some(rec) = skip {
+                    return Ok(MeshRes::Reused(c.cx, c.cz, rec.clone()));
+                }
                 let (meshes, dquads, squads) = crate::mesh::mesh_chunk_detail(&tile, &baked, c.cx, c.cz, clip, cave, closed, greedy, tints, extras, detail.as_deref());
                 let sort = |ms| sorted_meshes(ms, mats_list);
                 let sorted = sort(&meshes);
                 if sorted.is_empty() {
-                    return Ok(None);
+                    return Ok(MeshRes::Rebuilt(None, c.cx, c.cz, c.last_update, c.inhabited_time, c.data_hash));
                 }
                 let mut cells = None;
                 // per coarse level: origins of the cells whose solid blocks the coarse mesh drops
@@ -430,12 +622,19 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                     } else {
                         Vec::new()
                     };
-                    return Ok(Some((c.cx, c.cz, quads, 0, lo, hi, lq, sel, Some((meshes, lods, splats)), cells)));
+                    return Ok(MeshRes::Rebuilt(
+                        Some((c.cx, c.cz, quads, 0, lo, hi, lq, sel, Some((meshes, lods, splats)), cells)),
+                        c.cx,
+                        c.cz,
+                        c.last_update,
+                        c.inhabited_time,
+                        c.data_hash,
+                    ));
                 }
                 let path = out_dir.join("chunks").join(format!("c.{}.{}.{}", c.cx, c.cz, fmt.ext()));
                 let variants: Vec<usd::Variant> = vec![(crate::lod::NAMES[0], sorted)];
                 let bytes = usd::write_chunk_layer(&path, c.cx, c.cz, &variants, o.lod_distances, fmt)?;
-                Ok(Some((c.cx, c.cz, quads, bytes, lo, hi, lq, sel, None, cells)))
+                Ok(MeshRes::Rebuilt(Some((c.cx, c.cz, quads, bytes, lo, hi, lq, sel, None, cells)), c.cx, c.cz, c.last_update, c.inhabited_time, c.data_hash))
             })
             .collect();
         let mut refs = Vec::new();
@@ -443,15 +642,38 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         let mut outs: Vec<(i32, i32, i32, i32, usize, Lods)> = Vec::new();
         for r in results {
             match r? {
-                None => n_empty += 1,
-                Some((cx, cz, q, b, lo, hi, lq, sel, lods, cells)) => {
+                MeshRes::Reused(cx, cz, rec) => {
+                    reused_chunks += 1;
+                    if rec.empty {
+                        n_empty += 1;
+                    } else {
+                        n_exported += 1;
+                        if rec.lod_sel > 0 {
+                            lod_selection.push((cx, cz, rec.lod_sel));
+                        }
+                        total_quads += rec.quads;
+                        ymin = ymin.min(rec.y_min);
+                        ymax = ymax.max(rec.y_max);
+                        refs.push((cz, cx));
+                    }
+                    next_manifest.chunks.insert((cx, cz), rec);
+                }
+                MeshRes::Rebuilt(None, cx, cz, last_update, inhabited_time, data_hash) => {
+                    rebuilt_chunks += 1;
+                    n_empty += 1;
+                    next_manifest
+                        .chunks
+                        .insert((cx, cz), crate::incremental::ChunkRecord { last_update, inhabited_time, data_hash, empty: true, quads: 0, y_min: 0, y_max: 0, lod_sel: 0 });
+                }
+                MeshRes::Rebuilt(Some((cx, cz, q, b, lo, hi, lq, sel, lods, cells)), _, _, last_update, inhabited_time, data_hash) => {
+                    rebuilt_chunks += 1;
                     if let (Some(w), Some((my, cs))) = (vw.as_mut(), cells) {
                         w.add_chunk_cells(cx, cz, my, &cs);
                     }
-                    if let (Some(w), Some(l)) = (vw.as_mut(), lods.as_ref()) {
-                        if let Some(s3) = l.2.get(2) {
-                            w.add_chunk_splats(cx, cz, s3);
-                        }
+                    if let (Some(w), Some(l)) = (vw.as_mut(), lods.as_ref())
+                        && let Some(s3) = l.2.get(2)
+                    {
+                        w.add_chunk_splats(cx, cz, s3);
                     }
                     if let Some(l) = lods {
                         for (i, sp) in l.2.iter().enumerate() {
@@ -468,9 +690,13 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                     }
                     total_quads += q;
                     total_bytes += b;
-                    ymin = ymin.min(lo.floor() as i32);
-                    ymax = ymax.max(hi.ceil() as i32);
+                    let (y0, y1) = (lo.floor() as i32, hi.ceil() as i32);
+                    ymin = ymin.min(y0);
+                    ymax = ymax.max(y1);
                     refs.push((cz, cx));
+                    next_manifest
+                        .chunks
+                        .insert((cx, cz), crate::incremental::ChunkRecord { last_update, inhabited_time, data_hash, empty: false, quads: q, y_min: y0, y_max: y1, lod_sel: sel });
                 }
             }
         }
@@ -485,7 +711,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                     groups.entry((c.1.div_euclid(usd::TILE), c.0.div_euclid(usd::TILE))).or_default().push(i);
                 }
                 let groups: Vec<((i32, i32), Vec<usize>)> = groups.into_iter().collect();
-                n_tiles = groups.len();
+                n_tiles = groups.len() + reused_tiles.len();
                 // viewer cache: one blob per tile and level (0..3)
                 if let Some(w) = vw.as_mut() {
                     let blobs: Vec<crate::vcache::Blob> = groups
@@ -497,7 +723,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                                         .iter()
                                         .map(|&i| {
                                             let c = &outs[i];
-                                            let m = if lv == 0 { &c.5 .0 } else { &c.5 .1[lv as usize - 1] };
+                                            let m = if lv == 0 { &c.5.0 } else { &c.5.1[lv as usize - 1] };
                                             (m, [((c.0 - tx * usd::TILE) * 16) as f32, 0.0, ((c.1 - tz * usd::TILE) * 16) as f32])
                                         })
                                         .collect();
@@ -508,7 +734,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                                         idx.iter()
                                             .filter_map(|&i| {
                                                 let c = &outs[i];
-                                                c.5 .2.get(lv as usize - 1).map(|s| (s, [((c.0 - tx * usd::TILE) * 16) as f32, 0.0, ((c.1 - tz * usd::TILE) * 16) as f32]))
+                                                c.5.2.get(lv as usize - 1).map(|s| (s, [((c.0 - tx * usd::TILE) * 16) as f32, 0.0, ((c.1 - tz * usd::TILE) * 16) as f32]))
                                             })
                                             .collect()
                                     };
@@ -519,7 +745,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                         .collect();
                     w.write_region(*rx, *rz, blobs)?;
                 }
-                // tile layers, in parallel
+                // tile layers, in parallel (only rebuilt tiles; reused tiles stay untouched on disk)
                 let written: Vec<Result<u64>> = groups
                     .par_iter()
                     .filter(|_| usd_out)
@@ -528,11 +754,11 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                             .iter()
                             .map(|&i| {
                                 let c = &outs[i];
-                                let mut v: Vec<usd::Variant> = vec![(crate::lod::NAMES[0], sorted_meshes(&c.5 .0, mats_list))];
-                                for (k, l) in c.5 .1.iter().enumerate() {
+                                let mut v: Vec<usd::Variant> = vec![(crate::lod::NAMES[0], sorted_meshes(&c.5.0, mats_list))];
+                                for (k, l) in c.5.1.iter().enumerate() {
                                     v.push((crate::lod::NAMES[k + 1], sorted_meshes(l, mats_list)));
                                 }
-                                (c.0, c.1, v, &c.5 .2[..])
+                                (c.0, c.1, v, &c.5.2[..])
                             })
                             .collect();
                         usd::write_tile_layer(&out_dir.join(usd::tile_file(*tx, *tz)), &chunks, o.lod_distances)
@@ -544,13 +770,19 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                 // region layer (tile payloads + static LOD choice) and overview (coarsest level per tile)
                 let mut entries = Vec::new();
                 let mut ov_tiles: Vec<(i32, i32, i32, i32, BTreeMap<u32, crate::mesh::MeshBuf>)> = Vec::new();
+                for ((tz, tx), trec) in &reused_tiles {
+                    entries.push(usd::TileEntry { tx: *tx, tz: *tz, y0: trec.y0, y1: trec.y1, chunks: trec.chunks.clone() });
+                    next_manifest.tiles.insert((*tx, *tz), trec.clone());
+                }
                 for ((tz, tx), idx) in &groups {
                     let (y0, y1) = idx.iter().fold((i32::MAX, i32::MIN), |a, &i| (a.0.min(outs[i].2), a.1.max(outs[i].3)));
-                    entries.push(usd::TileEntry { tx: *tx, tz: *tz, y0, y1, chunks: idx.iter().map(|&i| (outs[i].0, outs[i].1, outs[i].4)).collect() });
+                    let tchunks: Vec<(i32, i32, usize)> = idx.iter().map(|&i| (outs[i].0, outs[i].1, outs[i].4)).collect();
+                    next_manifest.tiles.insert((*tx, *tz), crate::incremental::TileRecord { y0, y1, chunks: tchunks.clone() });
+                    entries.push(usd::TileEntry { tx: *tx, tz: *tz, y0, y1, chunks: tchunks });
                     let mut merged: BTreeMap<u32, crate::mesh::MeshBuf> = BTreeMap::new();
                     for &i in idx {
                         let c = &outs[i];
-                        if let Some(coarsest) = c.5 .1.last() {
+                        if let Some(coarsest) = c.5.1.last() {
                             let off = [((c.0 - tx * usd::TILE) * 16) as f32, 0.0, ((c.1 - tz * usd::TILE) * 16) as f32];
                             for (mid, m) in coarsest {
                                 merged.entry(*mid).or_default().append(m, off);
@@ -561,17 +793,43 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                         ov_tiles.push((*tx, *tz, y0, y1, merged));
                     }
                 }
+                entries.sort_by_key(|e| (e.tz, e.tx));
                 drop(outs);
                 if usd_out {
                     total_bytes += usd::write_payload_region(&o.out.join("regions").join(&name), &entries)?;
                 }
-                let ov: Vec<usd::OverviewTile> = ov_tiles.iter().map(|t| (t.0, t.1, t.2, t.3, sorted_meshes(&t.4, &baker.mats.list))).collect();
-                overview_quads += ov.iter().flat_map(|t| t.4.iter()).map(|(_, m)| m.quads).sum::<usize>();
-                if !ov.is_empty() && usd_out {
-                    let oname = format!("r.{rx}.{rz}.usdc");
-                    total_bytes += usd::write_overview_layer(&o.out.join("overview").join(&oname), &ov)?;
+                let oname = format!("r.{rx}.{rz}.usdc");
+                let opath = o.out.join("overview").join(&oname);
+                let all_tiles_reused = groups.is_empty() && !reused_tiles.is_empty() && opath.is_file();
+                if all_tiles_reused && usd_out {
                     overview_layers.push(format!("./overview/{oname}"));
                     overview_keys.push((*rx, *rz));
+                } else {
+                    // If a region has both reused and dirty tiles, build coarsest lod3 for reused tiles in the overview.
+                    if !reused_tiles.is_empty() && usd_out {
+                        for ((tz, tx), trec) in &reused_tiles {
+                            let mut merged: BTreeMap<u32, crate::mesh::MeshBuf> = BTreeMap::new();
+                            for &(cx, cz, _) in &trec.chunks {
+                                let (m, _, _) =
+                                    crate::lod::mesh_chunk_lod_dropped(&tile, &baked, lod_ctx.as_ref().unwrap(), cx, cz, crate::lod::FACTORS[2], clip, cave, closed, tints, false);
+                                let off = [((cx - tx * usd::TILE) * 16) as f32, 0.0, ((cz - tz * usd::TILE) * 16) as f32];
+                                for (mid, mb) in &m {
+                                    merged.entry(*mid).or_default().append(mb, off);
+                                }
+                            }
+                            if !merged.is_empty() {
+                                ov_tiles.push((*tx, *tz, trec.y0, trec.y1, merged));
+                            }
+                        }
+                    }
+                    ov_tiles.sort_by_key(|t| (t.1, t.0));
+                    let ov: Vec<usd::OverviewTile> = ov_tiles.iter().map(|t| (t.0, t.1, t.2, t.3, sorted_meshes(&t.4, &baker.mats.list))).collect();
+                    overview_quads += ov.iter().flat_map(|t| t.4.iter()).map(|(_, m)| m.quads).sum::<usize>();
+                    if !ov.is_empty() && usd_out {
+                        total_bytes += usd::write_overview_layer(&opath, &ov)?;
+                        overview_layers.push(format!("./overview/{oname}"));
+                        overview_keys.push((*rx, *rz));
+                    }
                 }
             } else {
                 let refs: Vec<String> = refs.iter().map(|(cz, cx)| format!("../chunks/c.{cx}.{cz}.{}", o.format.ext())).collect();
@@ -581,38 +839,47 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
             region_keys.push((*rx, *rz));
         }
         tm.mesh_write += t.elapsed().as_secs_f64();
-        println!(
-            "region {rx},{rz}: tile {}x{} chunks, {} loaded, {} chunks written{}, {:.2}s total so far, peak RSS {} MB",
-            cx1 - cx0 + 1,
-            cz1 - cz0 + 1,
-            loaded.len(),
-            refs.len(),
-            if o.lod { format!(" in {n_tiles} tile layers") } else { String::new() },
-            t0.elapsed().as_secs_f64(),
-            peak_rss_bytes() / (1 << 20)
-        );
+        if !o.quiet {
+            println!(
+                "region {rx},{rz}: tile {}x{} chunks, {} loaded, {} chunks written{}, {:.2}s total so far, peak RSS {} MB",
+                cx1 - cx0 + 1,
+                cz1 - cz0 + 1,
+                loaded_refs.len(),
+                refs.len(),
+                if o.lod { format!(" in {n_tiles} tile layers") } else { String::new() },
+                t0.elapsed().as_secs_f64(),
+                peak_rss_bytes() / (1 << 20)
+            );
+        }
+    }
+
+    if o.incremental {
+        next_manifest.save(&o.out)?;
     }
 
     let mats = &baker.mats;
     let vstats = match vw.take() {
         Some(w) => {
             let t = Instant::now();
-            let info = format!("duerer {} | {} | {} | {}", env!("CARGO_PKG_VERSION"), info.version_name.as_deref().unwrap_or("?"), o.dimension, o.command_line);
-            let mut v = w.finish(&mats.list, &o.out, &info)?;
+            let vinfo = format!("duerer {} | {} | {} | {}", env!("CARGO_PKG_VERSION"), info.version_name.as_deref().unwrap_or("?"), o.dimension, o.command_line);
+            let mut v = w.finish(&mats.list, &o.out, &vinfo, &crate::vcache::PipelineMeta { mc_version: info.version_name.as_deref().unwrap_or(""), source_kind, pbr: o.pbr })?;
             v["finish_seconds"] = serde_json::json!(t.elapsed().as_secs_f64());
-            println!("viewer cache: {v}");
+            if !o.quiet {
+                println!("viewer cache: {v}");
+            }
             v
         }
         None => serde_json::Value::Null,
     };
+    let merged_lights = if o.usd_lights && usd_out { crate::light::merge_and_cap_lights(usd_lights, 512) } else { Vec::new() };
+    let usd_lights_count = merged_lights.len();
     if usd_out {
         total_bytes += usd::write_materials(&o.out.join("materials.usda"), &mats.list, o.water_opacity, o.lod)?;
         total_bytes += usd::write_cycles_materials(&o.out.join("materials_cycles.usda"), &mats.list, o.water_opacity)?;
+        if o.materialx {
+            total_bytes += usd::write_mtlx_materials(&o.out.join("materials_mtlx.usda"), &mats.list, o.water_opacity)?;
+        }
         {
-            // Sun + sky (UsdLux) so viewers do not fall back to a flat camera headlight. UsdLux units:
-            // Hydra delegates scale DistantLight intensity by ~4 and other lights by pi (hdCycles light.cpp),
-            // so sun 1.0 / sky 0.25 match the Blender script's sun 3.5 / background 0.8.
-            let lights = "#usda 1.0\n(\n    defaultPrim = \"World\"\n    metersPerUnit = 1\n    upAxis = \"Y\"\n)\n\nover \"World\"\n{\n    def Scope \"Lights\"\n    {\n        def DistantLight \"Sun\"\n        {\n            float inputs:angle = 1\n            color3f inputs:color = (1, 0.96, 0.9)\n            float inputs:intensity = 1\n            float3 xformOp:rotateXYZ = (-50, 35, 0)\n            uniform token[] xformOpOrder = [\"xformOp:rotateXYZ\"]\n        }\n\n        def DomeLight \"Sky\"\n        {\n            float inputs:intensity = 0.25\n            asset inputs:texture:file = @./textures/sky.png@\n            token inputs:texture:format = \"latlong\"\n        }\n    }\n}\n";
             // Sky gradient as a lat-long environment texture: Storm needs a texture on a DomeLight
             // (else it warns every frame), and both Storm and Cycles light from it.
             let (w, h) = (128u32, 64u32);
@@ -623,28 +890,34 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
                 image::Rgb(c.map(|x| (x * 255.0).round() as u8))
             });
             sky.save(o.out.join("textures").join("sky.png"))?;
-            std::fs::write(o.out.join("lights.usda"), lights)?;
-            total_bytes += lights.len() as u64;
-            let mut w = String::from("#usda 1.0\n(\n    defaultPrim = \"World\"\n    metersPerUnit = 1\n    upAxis = \"Y\"\n    doc = \"Open this instead of world.usda in renderers that use the Cycles Hydra delegate (native Cycles materials, sun + sky).\"\n    subLayers = [\n        @./lights.usda@,\n        @./materials_cycles.usda@,\n        @./world.usda@\n    ]\n)\n");
-            w.push('\n');
+            total_bytes += usd::write_lights_layer(&o.out.join("lights.usda"), &merged_lights)?;
+            let mut w = String::from(
+                "#usda 1.0\n(\n    defaultPrim = \"World\"\n    metersPerUnit = 1\n    upAxis = \"Y\"\n    doc = \"Open this instead of world.usda in renderers that use the Cycles Hydra delegate (native Cycles materials, sun + sky).\"\n    subLayers = [\n        @./lights.usda@,\n        @./materials_cycles.usda@,\n        @./world.usda@\n    ]\n)\n\n",
+            );
             std::fs::write(o.out.join("world_cycles.usda"), &w)?;
             total_bytes += w.len() as u64;
+            if o.materialx {
+                w = String::from(
+                    "#usda 1.0\n(\n    defaultPrim = \"World\"\n    metersPerUnit = 1\n    upAxis = \"Y\"\n    doc = \"Open this instead of world.usda in MaterialX / OpenPBR Hydra delegates (Storm, Karma, Blender MaterialX).\"\n    subLayers = [\n        @./lights.usda@,\n        @./materials_mtlx.usda@,\n        @./world.usda@\n    ]\n)\n\n",
+                );
+                std::fs::write(o.out.join("world_mtlx.usda"), &w)?;
+                total_bytes += w.len() as u64;
+            }
         }
         let mut root_refs = vec!["./materials.usda".to_string()];
         // LOD exports: the static LOD choice lives in the region layers (overs inside each tile prim;
         // a root sublayer listing every chunk would be ~400 MB of text for a whole world).
-        let sublayers = String::new();
         root_refs.extend(region_layers.iter().cloned());
-        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-        let custom = format!(
-        "{sublayers}    customLayerData = {{\n        string duerer_version = \"{}\"\n        string minecraft_version = \"{}\"\n        int data_version = {}\n        string dimension = \"{}\"\n        string world = \"{}\"\n        string command = \"{}\"\n    }}\n    doc = \"Exported by Duerer. Y-up, 1 unit = 1 block = 1 m, Minecraft world coordinates.\"\n",
-        env!("CARGO_PKG_VERSION"),
-        esc(info.version_name.as_deref().unwrap_or("")),
-        info.data_version.unwrap_or(0),
-        esc(&o.dimension),
-        esc(&o.world.display().to_string()),
-        esc(&o.command_line)
-    );
+        let world_str = o.world.display().to_string();
+        let custom = usd::format_custom_layer_data(&usd::StageMetadata {
+            duerer_version: env!("CARGO_PKG_VERSION"),
+            mc_version: info.version_name.as_deref().unwrap_or(""),
+            data_version: info.data_version.unwrap_or(0),
+            dimension: &o.dimension,
+            source_kind,
+            world: &world_str,
+            command: &o.command_line,
+        });
         if o.lod {
             total_bytes += usd::write_streaming_world(&o.out.join("world.usda"), &custom, "./materials.usda", &region_keys, &overview_keys)?;
         } else {
@@ -658,6 +931,7 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
     let threads = rayon::current_num_threads();
     let stats = serde_json::json!({
         "duerer_version": env!("CARGO_PKG_VERSION"),
+        "source_kind": source_kind,
         "command": o.command_line,
         "threads": threads,
         "dimension": o.dimension,
@@ -668,6 +942,11 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         "chunk_errors": n_errors.load(Ordering::Relaxed),
         "chunks_exported": n_exported,
         "chunks_empty": n_empty,
+        "incremental": o.incremental,
+        "reused_chunks": reused_chunks,
+        "rebuilt_chunks": rebuilt_chunks,
+        "materialx": o.materialx,
+        "usd_lights": usd_lights_count,
         "quads": total_quads,
         "block_states": baked.len(),
         "materials": mats.list.len(),
@@ -717,23 +996,28 @@ pub fn run(o: &Options) -> Result<serde_json::Value> {
         "viewer_cache": vstats,
     });
     std::fs::write(o.out.join("export_stats.json"), serde_json::to_string_pretty(&stats)?)?;
-    println!(
-        "done: {} chunk layers, {} quads, {} materials, {:.1} MB layers + {:.1} MB textures in {:.2}s ({:.1} chunks/s, {} threads), peak RSS {:.0} MB",
-        n_exported,
-        total_quads,
-        mats.list.len(),
-        total_bytes as f64 / 1e6,
-        tex_bytes as f64 / 1e6,
-        elapsed,
-        n_exported as f64 / elapsed.max(1e-9),
-        threads,
-        peak_rss_bytes() as f64 / (1u64 << 20) as f64
-    );
-    if !no_geom.is_empty() {
-        println!("skipped (no JSON geometry, mostly block entities – TODO): {}", no_geom.iter().cloned().collect::<Vec<_>>().join(", "));
-    }
-    if !mats.missing_textures.is_empty() {
-        println!("missing textures ({}): {:?}", mats.missing_textures.len(), mats.missing_textures);
+    if !o.quiet {
+        println!(
+            "done: {} chunk layers, {} quads, {} materials, {:.1} MB layers + {:.1} MB textures in {:.2}s ({:.1} chunks/s, {} threads), peak RSS {:.0} MB",
+            n_exported,
+            total_quads,
+            mats.list.len(),
+            total_bytes as f64 / 1e6,
+            tex_bytes as f64 / 1e6,
+            elapsed,
+            n_exported as f64 / elapsed.max(1e-9),
+            threads,
+            peak_rss_bytes() as f64 / (1u64 << 20) as f64
+        );
+        if o.incremental {
+            println!("incremental: {reused_chunks} reused, {rebuilt_chunks} rebuilt");
+        }
+        if !no_geom.is_empty() {
+            println!("skipped (no JSON geometry, mostly block entities – TODO): {}", no_geom.iter().cloned().collect::<Vec<_>>().join(", "));
+        }
+        if !mats.missing_textures.is_empty() {
+            println!("missing textures ({}): {:?}", mats.missing_textures.len(), mats.missing_textures);
+        }
     }
     Ok(stats)
 }

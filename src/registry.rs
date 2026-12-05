@@ -76,6 +76,11 @@ impl Registry {
     }
 
     #[cfg(test)] // test helper
+    pub fn is_empty(&self) -> bool {
+        self.inner.lock().unwrap().list.is_empty()
+    }
+
+    #[cfg(test)] // test helper
     pub fn get(&self, id: u16) -> Arc<BlockState> {
         self.inner.lock().unwrap().list[id as usize].clone()
     }
@@ -97,5 +102,11 @@ impl Registry {
 
     pub fn snapshot(&self) -> Vec<Arc<BlockState>> {
         self.inner.lock().unwrap().list.clone()
+    }
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self::new()
     }
 }

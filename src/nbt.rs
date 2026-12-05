@@ -3,7 +3,7 @@
 //! Strings are Java "modified UTF-8"; we decode them as UTF-8 lossily, which only
 //! differs for embedded NUL and supplementary characters (irrelevant for block names).
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tag {

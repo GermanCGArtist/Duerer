@@ -15,7 +15,7 @@
 //!   cut file size ~3–5× on flat terrain.
 
 use crate::anvil::{ChunkColumn, SectionBlocks};
-use crate::model::{default_uv, face_corners, Baked, Dir, Fluid};
+use crate::model::{Baked, Dir, Fluid, default_uv, face_corners};
 use crate::registry::AIR;
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -324,10 +324,10 @@ pub fn collect_tints(tile: &Tile, baked: &[Baked], cx: i32, cz: i32, clip: Optio
             let wz = cz * 16 + z as i32;
             for x in 0..16 {
                 let wx = cx * 16 + x as i32;
-                if let Some(c) = clip {
-                    if wx < c.x1 || wx > c.x2 || wz < c.z1 || wz > c.z2 {
-                        continue;
-                    }
+                if let Some(c) = clip
+                    && (wx < c.x1 || wx > c.x2 || wz < c.z1 || wz > c.z2)
+                {
+                    continue;
                 }
                 let b = &baked[tile.blocks[tile.idx(lcx * 16 + x, ly, lcz * 16 + z)] as usize];
                 for &(tpl, k) in &b.tint_tpls {
@@ -362,6 +362,33 @@ pub fn mesh_chunk(
 /// the ones inside cells the coarse mesh drops).
 pub type SolidQuads = Vec<([i32; 3], crate::splat::DetailQuad)>;
 
+/// Deterministic position-seeded hash (matching Minecraft `Mth.getSeed` distribution).
+#[inline]
+pub fn pos_seed(x: i32, y: i32, z: i32) -> u64 {
+    let mut h = (x as i64 as u64).wrapping_mul(3129871) ^ (z as i64 as u64).wrapping_mul(116129781) ^ (y as i64 as u64);
+    h = h.wrapping_mul(h).wrapping_mul(42317861).wrapping_add(h.wrapping_mul(11));
+    (h >> 16) ^ (h >> 32)
+}
+
+#[inline]
+fn select_variant(b: &Baked, wx: i32, wy: i32, wz: i32) -> &[crate::model::Quad] {
+    if b.variant_quads.is_empty() {
+        return &b.quads;
+    }
+    let total_w: u32 = b.variant_quads.iter().map(|(w, _)| *w).sum();
+    if total_w == 0 {
+        return &b.quads;
+    }
+    let mut r = (pos_seed(wx, wy, wz) % (total_w as u64)) as u32;
+    for (w, qv) in &b.variant_quads {
+        if r < *w {
+            return qv;
+        }
+        r -= *w;
+    }
+    &b.quads
+}
+
 /// `mesh_chunk`, additionally returning every visible full-detail quad of the block states marked in
 /// `detail` (chunk-local positions, resolved materials, before greedy merging) and, when `detail` is
 /// given, those of all other blocks with their world position (`SolidQuads`), for splat LODs.
@@ -388,10 +415,10 @@ pub fn mesh_chunk_detail(
             if y < tile.min_y {
                 return Cell::Block(AIR, true);
             }
-            if let Some(c) = clip {
-                if x < c.x1 || x > c.x2 || z < c.z1 || z > c.z2 {
-                    return Cell::Block(AIR, true);
-                }
+            if let Some(c) = clip
+                && (x < c.x1 || x > c.x2 || z < c.z1 || z > c.z2)
+            {
+                return Cell::Block(AIR, true);
             }
         }
         tile.cell(x, y, z)
@@ -408,17 +435,17 @@ pub fn mesh_chunk_detail(
         let wy = tile.min_y + ly as i32;
         for z in 0..16 {
             let wz = cz * 16 + z as i32;
-            if let Some(c) = clip {
-                if wz < c.z1 || wz > c.z2 {
-                    continue;
-                }
+            if let Some(c) = clip
+                && (wz < c.z1 || wz > c.z2)
+            {
+                continue;
             }
             for x in 0..16 {
                 let wx = cx * 16 + x as i32;
-                if let Some(c) = clip {
-                    if wx < c.x1 || wx > c.x2 {
-                        continue;
-                    }
+                if let Some(c) = clip
+                    && (wx < c.x1 || wx > c.x2)
+                {
+                    continue;
                 }
                 let i = tile.idx(lcx * 16 + x, ly, lcz * 16 + z);
                 let s = tile.blocks[i];
@@ -440,7 +467,7 @@ pub fn mesh_chunk_detail(
                 let oy = wy as f32;
                 let oz = z as f32;
                 let is_detail = detail.is_some_and(|d| d.get(s as usize).copied().unwrap_or(false));
-                for q in &b.quads {
+                for q in select_variant(b, wx, wy, wz) {
                     if let Some(d) = q.cull {
                         let (dx, dy, dz) = d.offset();
                         let (nb, nvis) = below(cell(wx + dx, wy + dy, wz + dz));
@@ -483,11 +510,9 @@ pub fn mesh_chunk_detail(
                             sq.push(([wx, wy, wz], d));
                         }
                     }
-                    if greedy {
-                        if let Some(mi) = q.merge {
-                            gm.push(resolve(q.tint, q.mat), mi, [x as i32, wy, z as i32]);
-                            continue;
-                        }
+                    if greedy && let Some(mi) = q.merge {
+                        gm.push(resolve(q.tint, q.mat), mi, [x as i32, wy, z as i32]);
+                        continue;
                     }
                     let mut pos = q.pos;
                     for p in &mut pos {
@@ -547,15 +572,13 @@ pub fn mesh_chunk_detail(
     }
     for (p, mat, quads) in extras {
         let [wx, wy, wz] = *p;
-        if let Some(c) = clip {
-            if wx < c.x1 || wx > c.x2 || wz < c.z1 || wz > c.z2 {
-                continue;
-            }
+        if let Some(c) = clip
+            && (wx < c.x1 || wx > c.x2 || wz < c.z1 || wz > c.z2)
+        {
+            continue;
         }
-        if cave_cull {
-            if let Cell::Block(_, false) = tile.cell(wx, wy, wz) {
-                continue;
-            }
+        if cave_cull && let Cell::Block(_, false) = tile.cell(wx, wy, wz) {
+            continue;
         }
         let o = [(wx - cx * 16) as f32, wy as f32, (wz - cz * 16) as f32];
         for (pos, uv) in quads {
@@ -598,6 +621,7 @@ mod tests {
             join_same: true,
             tint_tpls: vec![],
             fluid_tint: None,
+            variant_quads: vec![],
             quads,
             full_opaque: [opaque; 6],
             full_geom: [true; 6],
@@ -624,6 +648,7 @@ mod tests {
             join_same: true,
             tint_tpls: vec![],
             fluid_tint: None,
+            variant_quads: vec![],
         }
     }
 
@@ -773,7 +798,7 @@ mod tests {
     /// wall, so its faces must be kept; one that doesn't touch it stays culled.
     #[test]
     fn edge_seeds_keep_caves_cut_by_the_edge() {
-        let baked = vec![air(), cube(true, 1)];
+        let baked = [air(), cube(true, 1)];
         let mut t = Tile::new(0, 0, 1, 1, 0, 16);
         for y in 0..10 {
             for z in 0..16 {
@@ -924,5 +949,28 @@ mod tests {
         let (lo, hi) = t.extent();
         assert_eq!((lo, hi), ([0.0, 1.0, 0.0], [2.0, 1.0, 1.0]));
         assert_eq!(t.st.len(), 4);
+    }
+
+    #[test]
+    fn deterministic_weighted_variant_selection() {
+        let mut b = cube(true, 1);
+        let mut q2 = b.quads.clone();
+        for q in &mut q2 {
+            q.mat = 99;
+        }
+        b.variant_quads = vec![(1, b.quads.clone()), (3, q2)];
+        let baked = vec![air(), b];
+        let mut t = Tile::new(0, 0, 1, 1, 0, 16);
+        for x in 0..8 {
+            let i = t.idx(x, 5, 0);
+            t.blocks[i] = 1;
+        }
+        t.mark_all_visible();
+        let m1 = mesh_chunk(&t, &baked, 0, 0, None, false, false, false, None, &[]);
+        let m2 = mesh_chunk(&t, &baked, 0, 0, None, false, false, false, None, &[]);
+        // 100% deterministic across runs
+        assert_eq!(m1.get(&1).map(|m| m.quads), m2.get(&1).map(|m| m.quads));
+        assert_eq!(m1.get(&99).map(|m| m.quads), m2.get(&99).map(|m| m.quads));
+        assert!(m1.contains_key(&1) && m1.contains_key(&99), "both weighted variants selected across positions");
     }
 }

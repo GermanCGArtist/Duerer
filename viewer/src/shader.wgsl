@@ -9,6 +9,7 @@ struct Mat {
 
 @group(0) @binding(1) var atlas: texture_2d_array<f32>;
 @group(0) @binding(2) var<storage, read> mats: array<Mat>;
+@group(0) @binding(3) var atlas_pbr: texture_2d_array<f32>;
 
 struct PC {
     origin: vec4<f32>,       // node origin relative to the camera, w = 1 / quantisation scale
@@ -64,10 +65,10 @@ struct Texel {
     lvl: i32,
 };
 
-fn fetch(uv: vec2<f32>, id: u32) -> Texel {
+fn fetch_with_derivs(uv: vec2<f32>, id: u32, duv1: vec2<f32>, duv2: vec2<f32>) -> Texel {
     // manual mip selection from the continuous UVs (greedy faces repeat the texture per block)
-    let du = dpdx(uv) * f32(TILE);
-    let dv = dpdy(uv) * f32(TILE);
+    let du = duv1 * f32(TILE);
+    let dv = duv2 * f32(TILE);
     let rho = max(dot(du, du), dot(dv, dv));
     let lod = clamp(0.5 * log2(max(rho, 1e-8)), 0.0, 4.0);
     let lvl = u32(lod + 0.5);
@@ -84,6 +85,59 @@ fn fetch(uv: vec2<f32>, id: u32) -> Texel {
     r.lvl = i32(lvl);
     r.albedo = textureLoad(atlas, r.coord, i32(page), r.lvl);
     return r;
+}
+
+struct PbrTexel {
+    tn: vec3<f32>,
+    ao: f32,
+    roughness: f32,
+    metallic: f32,
+};
+
+fn fetch_pbr(t: Texel) -> PbrTexel {
+    var r: PbrTexel;
+    if (g.fog.z < 0.5) {
+        let na = textureLoad(atlas_pbr, vec2<i32>(0, 0), 0, 0);
+        let orm = textureLoad(atlas_pbr, vec2<i32>(0, 0), 1, 0);
+        r.tn = vec3<f32>(0.0, 0.0, 1.0);
+        r.ao = min(na.a, orm.r);
+        r.roughness = clamp(orm.g, 0.04, 1.0);
+        r.metallic = clamp(orm.b, 0.0, 1.0);
+        return r;
+    }
+    let na = textureLoad(atlas_pbr, t.coord, i32(t.page), t.lvl);
+    let orm = textureLoad(atlas_pbr, t.coord, i32(t.page + u32(g.fog.z)), t.lvl);
+    var tn = na.xyz * 2.0 - 1.0;
+    if (dot(tn, tn) < 0.01) {
+        tn = vec3<f32>(0.0, 0.0, 1.0);
+    } else {
+        tn = normalize(tn);
+    }
+    r.tn = tn;
+    r.ao = min(na.a, orm.r);
+    r.roughness = clamp(orm.g, 0.04, 1.0);
+    r.metallic = clamp(orm.b, 0.0, 1.0);
+    return r;
+}
+
+fn tangent_frame(n: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f32>, duv2: vec2<f32>) -> mat3x3<f32> {
+    let det = duv1.x * duv2.y - duv1.y * duv2.x;
+    if (abs(det) > 1e-12) {
+        let inv_det = 1.0 / det;
+        var t = (dp1 * duv2.y - dp2 * duv1.y) * inv_det;
+        var b = (dp2 * duv1.x - dp1 * duv2.x) * inv_det;
+        t = t - n * dot(n, t);
+        b = b - n * dot(n, b);
+        let t2 = dot(t, t);
+        let b2 = dot(b, b);
+        if (t2 > 1e-10 && b2 > 1e-10) {
+            return mat3x3<f32>(t * inverseSqrt(t2), b * inverseSqrt(b2), n);
+        }
+    }
+    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, -1.0), abs(n.y) > 0.9);
+    let ft = normalize(cross(up, n));
+    let fb = cross(n, ft);
+    return mat3x3<f32>(ft, fb, n);
 }
 
 // LOD cross-fade: a node fading in keeps the pixels with noise < v, the node it replaces (fading
@@ -110,16 +164,21 @@ struct GOut {
     @location(0) albedo: vec4<f32>,  // linear albedo (sRGB target)
     @location(1) normal: vec4<f32>,  // n * 0.5 + 0.5
     @location(2) emis: vec4<f32>,    // emitted light (HDR)
+    @location(3) orm: vec4<f32>,     // r: ao, g: roughness, b: metallic, a: pbr active
 };
 
 // Deferred: the G-buffer pass only fetches and alpha-tests; sun, shadows, ambient and AO are
 // evaluated once per pixel in the composite (Apple GPUs lose hidden-surface removal with discard).
 @fragment
 fn fs_opaque(i: VOut) -> GOut {
+    let duv1 = dpdx(i.uv);
+    let duv2 = dpdy(i.uv);
+    let dp1 = dpdx(i.rel);
+    let dp2 = dpdy(i.rel);
     if (!fade_keep(i.pos.xy)) {
         discard;
     }
-    let t = fetch(i.uv, i.mat);
+    let t = fetch_with_derivs(i.uv, i.mat, duv1, duv2);
     let m = mats[i.mat];
     let kind = u32(m.a.x);
     if ((kind == 1u || kind == 5u) && t.albedo.a < 0.5) {
@@ -132,20 +191,32 @@ fn fs_opaque(i: VOut) -> GOut {
     } else if (m.a.y > 0.0 && m.a.z > 0.5) {
         e = textureLoad(atlas, t.coord, i32(t.page + u32(g.params.x)), t.lvl).rgb * min(1.0, 0.5 + m.a.y) * g.params.w;
     }
+    let geom_n = normalize(i.n);
+    var n = geom_n;
+    var orm = vec4<f32>(1.0, 0.9, 0.0, 0.0);
+    if (g.params.z > 0.5) {
+        let pbr = fetch_pbr(t);
+        let tbn = tangent_frame(geom_n, dp1, dp2, duv1, duv2);
+        n = normalize(tbn * pbr.tn);
+        orm = vec4<f32>(pbr.ao, pbr.roughness, pbr.metallic, 1.0);
+    }
     var o: GOut;
     o.albedo = vec4<f32>(albedo, 1.0);
-    o.normal = vec4<f32>(normalize(i.n) * 0.5 + 0.5, 1.0);
+    o.normal = vec4<f32>(n * 0.5 + 0.5, 1.0);
     o.emis = vec4<f32>(e, 1.0);
+    o.orm = orm;
     return o;
 }
 
 @fragment
 fn fs_shadow(i: VOut) {
+    let duv1 = dpdx(i.uv);
+    let duv2 = dpdy(i.uv);
     // casters cross-fade like the view (complementary dither in shadow-map texels; PCF blends it)
     if (!fade_keep(i.pos.xy)) {
         discard;
     }
-    let t = fetch(i.uv, i.mat);
+    let t = fetch_with_derivs(i.uv, i.mat, duv1, duv2);
     let kind = u32(mats[i.mat].a.x);
     if ((kind == 1u || kind == 5u) && t.albedo.a < 0.5) {
         discard;
@@ -180,10 +251,14 @@ fn water_normal(w: vec2<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_trans(i: VOut, @builtin(front_facing) front: bool) -> OitOut {
+    let duv1 = dpdx(i.uv);
+    let duv2 = dpdy(i.uv);
+    let dp1 = dpdx(i.rel);
+    let dp2 = dpdy(i.rel);
     if (!fade_keep(i.pos.xy)) {
         discard;
     }
-    let t = fetch(i.uv, i.mat);
+    let t = fetch_with_derivs(i.uv, i.mat, duv1, duv2);
     let kind = u32(mats[i.mat].a.x);
     // glass and other translucent blocks: back faces culled like in Minecraft (water: both sides)
     if (kind != 3u && !front) {
@@ -196,16 +271,20 @@ fn fs_trans(i: VOut, @builtin(front_facing) front: bool) -> OitOut {
     var a = t.albedo.a;
     let v = normalize(i.rel);
     let albedo = debug_tint(t.albedo.rgb);
-    let ndl = max(dot(n, g.sun.xyz), 0.0);
+    var nn = n;
+    if (kind == 3u && n.y > 0.5) {
+        nn = water_normal((i.rel.xz + g.cam.xz));
+    } else if (kind != 3u && g.params.z > 0.5) {
+        let pbr = fetch_pbr(t);
+        let tbn = tangent_frame(n, dp1, dp2, duv1, duv2);
+        nn = normalize(tbn * pbr.tn);
+    }
+    let ndl = max(dot(nn, g.sun.xyz), 0.0);
     var sh = 1.0;
     if (ndl > 0.0) {
         sh = shadow_at(i.rel, n);
     }
-    var c = albedo * (g.sun_color.rgb * g.sun_color.w * ndl * sh + ambient(n));
-    var nn = n;
-    if (kind == 3u && n.y > 0.5) {
-        nn = water_normal((i.rel.xz + g.cam.xz));
-    }
+    var c = albedo * (g.sun_color.rgb * g.sun_color.w * ndl * sh + ambient(nn));
     let cosv = clamp(dot(-v, nn), 0.0, 1.0);
     let fres = 0.02 + 0.98 * pow(1.0 - cosv, 5.0);
     let r = reflect(v, nn);

@@ -7,12 +7,12 @@ struct Globals {
     sun: vec4<f32>,              // xyz direction to the sun, w ambient strength
     sun_color: vec4<f32>,        // rgb, w intensity
     cam: vec4<f32>,              // world xyz (wrapped, for waves), w time in s
-    params: vec4<f32>,           // x atlas pages, y debug tint, z unused, w emission scale
+    params: vec4<f32>,           // x atlas pages, y debug tint, z pbr on (0/1), w emission scale
     cascades: vec4<f32>,         // far distance of each cascade
     cascade_r: vec4<f32>,        // radius of each cascade's ortho box
     misc: vec4<f32>,             // x shadow map size, y exposure, z bloom strength, w AO strength
     screen: vec4<f32>,           // w, h, 1/w, 1/h
-    fog: vec4<f32>,              // x density (1/blocks), y AO radius
+    fog: vec4<f32>,              // x density (1/blocks), y AO radius, z pbr pages (0 if fallback)
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
