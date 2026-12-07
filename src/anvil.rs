@@ -353,7 +353,7 @@ mod tests {
     fn unpack_roundtrip_all_widths() {
         for bits in 4..=15u32 {
             let max = (1u32 << bits) - 1;
-            let vals: Vec<u16> = (0..4096u32).map(|i| ((i * 2654435761u32) % (max + 1)) as u16).collect();
+            let vals: Vec<u16> = (0..4096u32).map(|i| ((u64::from(i) * 2654435761) % u64::from(max + 1)) as u16).collect();
             let packed = pack(&vals, bits);
             // The 1.16+ scheme wastes trailing bits for widths that don't divide 64.
             assert_eq!(packed.len(), 4096usize.div_ceil((64 / bits) as usize));
