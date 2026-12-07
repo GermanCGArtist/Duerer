@@ -5,11 +5,16 @@ use std::time::Instant;
 use winit::event::WindowEvent;
 use winit::window::Window;
 
+pub fn logo_image() -> image::RgbaImage {
+    image::load_from_memory(include_bytes!("../assets/icon.png")).expect("valid Dürer PNG").into_rgba8()
+}
+
 pub struct Ui {
     pub ctx: egui::Context,
     pub state: egui_winit::State,
     pub renderer: egui_wgpu::Renderer,
     copied_at: Option<Instant>,
+    logo: egui::TextureHandle,
 }
 
 pub struct UiModel<'a> {
@@ -63,7 +68,10 @@ impl Ui {
         let state =
             egui_winit::State::new(ctx.clone(), egui::ViewportId::ROOT, window, Some(window.scale_factor() as f32), None, Some(device.limits().max_texture_dimension_2d as usize));
         let renderer = egui_wgpu::Renderer::new(device, format, None, 1, false);
-        Self { ctx, state, renderer, copied_at: None }
+        let logo = logo_image();
+        let image = egui::ColorImage::from_rgba_unmultiplied([logo.width() as usize, logo.height() as usize], logo.as_raw());
+        let logo = ctx.load_texture("Dürer logo", image, egui::TextureOptions::LINEAR);
+        Self { ctx, state, renderer, copied_at: None, logo }
     }
 
     pub fn on_window_event(&mut self, window: &Window, event: &WindowEvent) -> egui_winit::EventResponse {
@@ -104,6 +112,7 @@ impl Ui {
             let mut open = *model.inspector_open;
             egui::Window::new("Dürer Inspector").open(&mut open).default_pos([12.0, 12.0]).default_width(340.0).resizable(true).show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    ui.image((self.logo.id(), egui::Vec2::splat(22.0)));
                     if ui.button("Resume Flight (Tab)").clicked() {
                         actions.resume_flight = true;
                     }

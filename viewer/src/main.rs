@@ -1515,7 +1515,7 @@ impl ApplicationHandler for App {
         if self.state.is_some() {
             return;
         }
-        let logo = image::load_from_memory(include_bytes!("../assets/icon.png")).expect("valid Dürer PNG").into_rgba8();
+        let logo = ui::logo_image();
         let (width, height) = logo.dimensions();
         let icon = winit::window::Icon::from_rgba(logo.into_raw(), width, height).expect("valid Dürer icon");
         let attrs =
