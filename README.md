@@ -1,5 +1,7 @@
 # Dürer v0.6.0
 
+<img src="viewer/assets/icon.png" width="112" alt="Dürer logo">
+
 Fast, multithreaded Rust (Edition 2024) CLI and library that exports Minecraft Java worlds (1.18+,
 audited for 26.3) and `.litematic` schematics to OpenUSD (binary USDC chunk layers, USDA top-level layers,
 MaterialX, Cycles) and GPU-ready caches for **`viewer`**, a cross-platform real-time `wgpu 24` + `egui 0.31`

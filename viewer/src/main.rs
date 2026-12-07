@@ -1515,7 +1515,11 @@ impl ApplicationHandler for App {
         if self.state.is_some() {
             return;
         }
-        let attrs = Window::default_attributes().with_title("Dürer viewer").with_inner_size(winit::dpi::LogicalSize::new(self.args.size.0, self.args.size.1));
+        let logo = image::load_from_memory(include_bytes!("../assets/icon.png")).expect("valid Dürer PNG").into_rgba8();
+        let (width, height) = logo.dimensions();
+        let icon = winit::window::Icon::from_rgba(logo.into_raw(), width, height).expect("valid Dürer icon");
+        let attrs =
+            Window::default_attributes().with_title("Dürer viewer").with_inner_size(winit::dpi::LogicalSize::new(self.args.size.0, self.args.size.1)).with_window_icon(Some(icon));
         let r = el.create_window(attrs).map_err(anyhow::Error::from).and_then(|w| State::new(Arc::new(w), self.args.clone()));
         match r {
             Ok(mut s) => {
